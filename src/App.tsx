@@ -2745,9 +2745,13 @@ function OwnerScreen({
         });
         const base64Data = await base64Promise;
         
-        const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY as string });
+        const apiKey = process.env.GEMINI_API_KEY;
+        if (!apiKey) {
+          throw new Error("API Key tidak ditemukan.");
+        }
+        const ai = new GoogleGenAI({ apiKey });
         const response = await ai.models.generateContent({
-          model: "gemini-3-flash-preview",
+          model: "gemini-2.0-flash",
           contents: [{
             parts: [
               { 
