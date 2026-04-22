@@ -14,7 +14,7 @@ import { GoogleGenAI, Type } from "@google/genai";
 import { 
   collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc, 
   addDoc, query, orderBy, limit, where, getDocs, writeBatch, serverTimestamp, getDocFromServer,
-  increment, deleteField
+  increment, deleteField, runTransaction
 } from "firebase/firestore";
 import { 
   ref, uploadBytes, getDownloadURL 
@@ -85,61 +85,68 @@ interface AppFeedback {
 
 const getNextOrderNumber = async (isFirebaseConfigured: boolean, orders: Order[]) => {
   let nextNumber = 1;
+  const today = new Date();
+  
+  // Create a YYYY-MM-DD string for local timezone
+  const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  
   const todayStart = new Date();
   todayStart.setHours(0, 0, 0, 0);
 
+  console.log("Generating next order number for:", dateStr);
+
+  const getLocalNextNumber = () => {
+    const todayOrders = orders.filter(o => {
+      // Pastikan timestamp valid sebelum membandingkan
+      if (!o.timestamp) return false;
+      const orderTime = o.timestamp instanceof Date ? o.timestamp : 
+                        (typeof (o.timestamp as any).toDate === 'function' ? (o.timestamp as any).toDate() : new Date(o.timestamp));
+      return !isNaN(orderTime.getTime()) && orderTime >= todayStart;
+    });
+    if (todayOrders.length > 0) {
+      const maxOrderNumber = Math.max(...todayOrders.map(o => {
+        if (!o.orderNumber) return 0;
+        const clean = o.orderNumber.toString().replace(/[^0-9]/g, '');
+        return parseInt(clean, 10) || 0;
+      }));
+      return maxOrderNumber + 1;
+    }
+    return 1;
+  };
+
   if (isFirebaseConfigured) {
     try {
-      // Query Firebase for the latest order today
-      const q = query(
-        collection(db, 'orders'), 
-        where('timestamp', '>=', todayStart),
-        orderBy('timestamp', 'desc'),
-        limit(1)
-      );
-      const querySnapshot = await getDocs(q);
-      
-      if (!querySnapshot.empty) {
-        const lastOrder = querySnapshot.docs[0].data();
-        if (lastOrder.orderNumber) {
-          const lastNum = parseInt(lastOrder.orderNumber, 10);
-          if (!isNaN(lastNum)) {
-            nextNumber = lastNum + 1;
-          }
+      const counterRef = doc(db, 'counters', dateStr);
+      const newNum = await runTransaction(db, async (transaction) => {
+        const counterDoc = await transaction.get(counterRef);
+        
+        if (!counterDoc.exists()) {
+          // Jika belum ada pesanan sama sekali hari ini, mulai dari 1.
+          // Kita tidak mengambil dari getLocalNextNumber() untuk mencegah customer mereset ke 1.
+          const startNum = 1;
+          transaction.set(counterRef, { count: startNum });
+          return startNum;
         }
-      }
-    } catch (err) {
-      console.error("Error fetching last order number from Firebase:", err);
-      // Fallback to local filtering if Firebase fails
-      const todayOrders = orders.filter(o => {
-        const orderTime = o.timestamp instanceof Date ? o.timestamp : new Date(o.timestamp);
-        return orderTime >= todayStart;
+
+        const currentCount = counterDoc.data().count || 0;
+        const newCount = currentCount + 1;
+        transaction.update(counterRef, { count: newCount });
+        return newCount;
       });
-      const maxOrderNumber = todayOrders.reduce((max, o) => {
-        if (o.orderNumber) {
-          const num = parseInt(o.orderNumber, 10);
-          return !isNaN(num) && num > max ? num : max;
-        }
-        return max;
-      }, 0);
-      nextNumber = maxOrderNumber + 1;
+      nextNumber = newNum;
+    } catch (err) {
+      console.error("Error with transaction for order number:", err);
+      // Jika terjadi error koneksi, beri nomor acak sementara (90-99) untuk menghindari bentrok / double
+      nextNumber = Math.floor(Math.random() * 10) + 90; 
     }
   } else {
-    // Offline/Local Fallback
-    const todayOrders = orders.filter(o => {
-      const orderTime = o.timestamp instanceof Date ? o.timestamp : new Date(o.timestamp);
-      return orderTime >= todayStart;
-    });
-    const maxOrderNumber = todayOrders.reduce((max, o) => {
-      if (o.orderNumber) {
-        const num = parseInt(o.orderNumber, 10);
-        return !isNaN(num) && num > max ? num : max;
-      }
-      return max;
-    }, 0);
-    nextNumber = maxOrderNumber + 1;
+    // Mode Lokal
+    nextNumber = getLocalNextNumber();
   }
-  return nextNumber.toString().padStart(2, '0');
+  
+  const finalNum = nextNumber.toString().padStart(2, '0');
+  console.log("Final next order number determined:", finalNum);
+  return finalNum;
 };
 
 const OWNER_WHATSAPP_NUMBER = '628123456789'; // GANTI DENGAN NOMOR WA OWNER (Gunakan kode negara, misal 628...)
@@ -581,6 +588,9 @@ const generateReceiptText = (order: Order) => {
   if (order.customerPhone) {
     const formattedPhone = order.customerPhone.replace(/^0/, '62');
     text += `WA Pelanggan: https://wa.me/${formattedPhone}\n`;
+  }
+  if (order.customerAddress) {
+    text += `Alamat Pengantaran: ${order.customerAddress}\n`;
   }
   text += `Jam Pemesanan: ${time}\n`;
   text += `--------------------------------\n`;
@@ -1086,6 +1096,50 @@ export default function App() {
   useEffect(() => {
     console.log("Firebase configured:", isFirebaseConfigured);
   }, [isFirebaseConfigured]);
+
+  // Synchronize Counter Daily (Owner Only)
+  useEffect(() => {
+    if (userRole === 'owner' && isFirebaseConfigured && orders.length > 0) {
+      const initCounter = async () => {
+        const today = new Date();
+        const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+        
+        const todayStart = new Date();
+        todayStart.setHours(0, 0, 0, 0);
+        
+        const todayOrders = orders.filter(o => {
+          if (!o.timestamp) return false;
+          const orderTime = o.timestamp instanceof Date ? o.timestamp : 
+                            (typeof (o.timestamp as any).toDate === 'function' ? (o.timestamp as any).toDate() : new Date(o.timestamp));
+          return !isNaN(orderTime.getTime()) && orderTime >= todayStart && !o.isDeleted;
+        });
+        
+        if (todayOrders.length > 0) {
+          const maxOrderNumber = Math.max(...todayOrders.map(o => {
+            if (!o.orderNumber) return 0;
+            const clean = o.orderNumber.toString().replace(/[^0-9]/g, '');
+            return parseInt(clean, 10) || 0;
+          }));
+          
+          if (maxOrderNumber > 0) {
+            try {
+              const counterRef = doc(db, 'counters', dateStr);
+              const counterSnap = await getDocFromServer(counterRef);
+              if (!counterSnap.exists() || counterSnap.data().count < maxOrderNumber) {
+                await setDoc(counterRef, { count: maxOrderNumber }, { merge: true });
+                console.log(`Synced counter for ${dateStr} to ${maxOrderNumber}`);
+              }
+            } catch (err) {
+              console.error("Failed to sync counter:", err);
+            }
+          }
+        }
+      };
+      
+      const timeoutId = setTimeout(initCounter, 3000);
+      return () => clearTimeout(timeoutId);
+    }
+  }, [orders.length, userRole, isFirebaseConfigured]);
 
   useEffect(() => {
     if (isFirebaseConfigured) {
@@ -2321,6 +2375,80 @@ function OwnerScreen({
     localStorage.setItem('owner_active_tab', activeTab);
   }, [activeTab]);
 
+  // One-time un-gapper for today's orders (Auto-Healer)
+  useEffect(() => {
+    if (!isFirebaseConfigured || orders.length === 0) return;
+    
+    // Check if we already healed today to prevent infinite loops
+    const today = new Date();
+    const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+    const lastHealed = sessionStorage.getItem('last_healed_date');
+    if (lastHealed === dateStr) return;
+
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+
+    const todayValidOrders = orders.filter(o => {
+      if (!o.timestamp) return false;
+      const orderTime = o.timestamp instanceof Date ? o.timestamp : 
+                        (typeof (o.timestamp as any).toDate === 'function' ? (o.timestamp as any).toDate() : new Date(o.timestamp));
+      return !isNaN(orderTime.getTime()) && orderTime >= todayStart && !o.isDeleted;
+    }).sort((a, b) => {
+      // Sort oldest to newest for chronological re-numbering
+      const timeA = a.timestamp instanceof Date ? a.timestamp.getTime() : new Date(a.timestamp).getTime();
+      const timeB = b.timestamp instanceof Date ? b.timestamp.getTime() : new Date(b.timestamp).getTime();
+      return timeA - timeB;
+    });
+
+    if (todayValidOrders.length > 0) {
+      let needsHealing = false;
+      let expectedNum = 1;
+      
+      // Check for strictly contiguous sequence
+      for (const order of todayValidOrders) {
+        const cleanVal = order.orderNumber ? parseInt(order.orderNumber.toString().replace(/[^0-9]/g, ''), 10) : 0;
+        if (cleanVal !== expectedNum) {
+          needsHealing = true;
+          break;
+        }
+        expectedNum++;
+      }
+
+      if (needsHealing) {
+        console.log("Gaps detected in today's order numbers! Auto-healing...");
+        const healOrders = async () => {
+          try {
+            const batchObj = writeBatch(db);
+            let nextNum = 1;
+
+            for (const order of todayValidOrders) {
+              if (order.firebaseKey) {
+                const ref = doc(db, 'orders', order.firebaseKey);
+                const stringNum = nextNum.toString().padStart(2, '0');
+                batchObj.update(ref, { orderNumber: stringNum });
+              }
+              nextNum++;
+            }
+
+            // Also reset the counter strictly to the new max
+            const counterRef = doc(db, 'counters', dateStr);
+            batchObj.set(counterRef, { count: nextNum - 1 });
+
+            await batchObj.commit();
+            console.log("Successfully healed order numbers");
+            sessionStorage.setItem('last_healed_date', dateStr);
+            showNotification("Sistem merapikan urutan nomor nota yang lompat.");
+          } catch (err) {
+            console.error("Failed to auto-heal order numbers", err);
+          }
+        };
+        healOrders();
+      } else {
+        sessionStorage.setItem('last_healed_date', dateStr);
+      }
+    }
+  }, [orders, isFirebaseConfigured, showNotification]);
+
   const [viewDetail, setViewDetail] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
@@ -2627,6 +2755,19 @@ function OwnerScreen({
             }
             await batch.commit();
           }
+          
+          if (isFirebaseConfigured) {
+            try {
+              // Update daily counter to prevent overlaps after import
+              const today = new Date();
+              const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+              const counterRef = doc(db, 'counters', dateStr);
+              await setDoc(counterRef, { count: currentOrderNum - 1 }, { merge: true });
+            } catch (err) {
+              console.error("Failed to update counter after import", err);
+            }
+          }
+          
           setReportFilterType('semua');
           showNotification("Data berhasil diimpor!");
         } else {
@@ -2745,23 +2886,25 @@ function OwnerScreen({
         });
         const base64Data = await base64Promise;
         
-        const apiKey = process.env.GEMINI_API_KEY;
-        if (!apiKey) {
-          throw new Error("API Key tidak ditemukan.");
-        }
-        const ai = new GoogleGenAI({ apiKey });
-        const response = await ai.models.generateContent({
-          model: "gemini-2.0-flash",
-          contents: [{
-            parts: [
-              { 
-                inlineData: { 
-                  data: base64Data, 
-                  mimeType: file.type 
-                } 
-              },
-              { 
-                text: `Ekstrak data penjualan dari gambar screenshot atau dokumen ini secara detail. 
+        const responseSchema = {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              Nama: { type: Type.STRING },
+              Tanggal: { type: Type.STRING },
+              Jam: { type: Type.STRING },
+              Total: { type: Type.NUMBER },
+              Menu: { type: Type.STRING },
+              Jumlah: { type: Type.NUMBER },
+              Harga: { type: Type.NUMBER },
+              Nota: { type: Type.STRING }
+            },
+            required: ["Nama", "Tanggal", "Jam", "Total"]
+          }
+        };
+
+        const promptText = `Ekstrak data penjualan dari gambar screenshot atau dokumen ini secara detail. 
                 PENTING: Ekstrak setiap baris produk sebagai objek terpisah.
                 Format output HARUS berupa JSON Array of Objects dengan field: 
                 - 'Nama' (Nama pelanggan)
@@ -2775,41 +2918,37 @@ function OwnerScreen({
                 
                 Jika ada banyak baris pesanan dalam satu nota, pastikan field 'Nota' konsisten untuk baris-baris tersebut agar bisa dikelompokkan.
                 Abaikan teks footer/header yang tidak relevan. 
-                PASTIKAN 'Tanggal' menggunakan tahun ini (${new Date().getFullYear()}) jika tidak disebutkan secara eksplisit.` 
-              }
-            ]
-          }],
-          config: {
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  Nama: { type: Type.STRING },
-                  Tanggal: { type: Type.STRING },
-                  Jam: { type: Type.STRING },
-                  Total: { type: Type.NUMBER },
-                  Menu: { type: Type.STRING },
-                  Jumlah: { type: Type.NUMBER },
-                  Harga: { type: Type.NUMBER },
-                  Nota: { type: Type.STRING }
-                },
-                required: ["Nama", "Tanggal", "Jam", "Total"]
-              }
-            }
-          }
+                PASTIKAN 'Tanggal' menggunakan tahun ini (${new Date().getFullYear()}) jika tidak disebutkan secara eksplisit.`;
+
+        // Gunakan server-side API untuk OCR agar aman di lingkungan production
+        const res = await fetch('/api/ocr', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            base64Data,
+            mimeType: file.type,
+            prompt: promptText,
+            responseSchema
+          })
         });
+
+        const resultData = await res.json();
         
-        const results = JSON.parse(response.text || "[]");
+        if (!resultData.success) {
+          throw new Error(resultData.error || "Gagal memproses data di server. Pastikan API Key sudah terkonfigurasi.");
+        }
+        
+        const results = resultData.data;
+        
         if (results && Array.isArray(results) && results.length > 0) {
           await processImportData(results);
         } else {
           showNotification("Gagal: Tidak ada data penjualan yang terbaca di gambar.");
         }
-      } catch (err) {
-        console.error("Image OCR Error:", err);
-        showNotification("Gagal: Sistem AI tidak dapat membaca gambar tersebut.");
+      } catch (err: any) {
+        console.error("Image OCR Error Detail:", err);
+        const errorMsg = err?.message || "Sistem AI tidak dapat membaca gambar tersebut.";
+        showNotification(`Gagal: ${errorMsg}`);
       } finally {
         setIsUploading(false);
         if (csvInputRef.current) csvInputRef.current.value = '';
@@ -4817,6 +4956,7 @@ function OwnerScreen({
                                 const d = parseDateString(reportFilterDate);
                                 d.setMonth(i);
                                 setReportFilterDate(formatDateToString(d));
+                                setShowDatePicker(false);
                               }}
                               className={`py-3 rounded-xl text-sm font-bold transition-all ${
                                 isSelected ? 'bg-[#3D2B1F] text-white' : 'text-[#3D2B1F] hover:bg-stone-100'
@@ -4864,6 +5004,7 @@ function OwnerScreen({
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   setReportFilterDate(formatDateToString(currentDayDate));
+                                  setShowDatePicker(false);
                                 }}
                                 className={`h-10 w-full flex items-center justify-center rounded-full text-sm font-bold transition-all ${
                                   isSelected 
@@ -7334,6 +7475,17 @@ function HomeScreen({
                     </div>
                     {selectedPaymentMethod === 'QRIS' ? <CheckCircle size={20} /> : <div className="text-[#D4AF37] text-xs font-bold">PILIH</div>}
                   </div>
+                  
+                  {selectedPaymentMethod === 'QRIS' && (
+                    <div className="flex justify-center p-4 bg-gray-50 rounded-2xl border border-gray-100">
+                      <img 
+                        src="https://raw.githubusercontent.com/Dinni-hub/QRIS-pembayaran/main/Screenshot%202026-04-22%20202242.png" 
+                        alt="QRIS Pembayaran Indomi Nite" 
+                        className="max-w-[200px] w-full rounded-xl object-contain drop-shadow-sm mix-blend-multiply"
+                        referrerPolicy="no-referrer"
+                      />
+                    </div>
+                  )}
 
                   <div 
                     onClick={() => setSelectedPaymentMethod('TUNAI')}
@@ -7762,6 +7914,17 @@ function CheckoutScreen({ address, onAddressChange, paymentMethod, onPaymentMeth
             </div>
             {paymentMethod === 'QRIS' && <CheckCircle size={20} className="text-[#3D2B1F]" />}
           </button>
+          
+          {paymentMethod === 'QRIS' && (
+            <div className="w-full relative flex justify-center p-4 bg-white/50 rounded-2xl border border-[#3D2B1F]/5 overflow-hidden">
+                <img 
+                  src="https://raw.githubusercontent.com/Dinni-hub/QRIS-pembayaran/main/Screenshot%202026-04-22%20202242.png" 
+                  alt="QRIS Pembayaran Indomi Nite" 
+                  className="max-w-[200px] w-full rounded-xl object-contain drop-shadow-md"
+                  referrerPolicy="no-referrer"
+                />
+            </div>
+          )}
 
           <button 
             onClick={() => onPaymentMethodChange('TUNAI')}

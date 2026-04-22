@@ -2,6 +2,7 @@ import express from "express";
 import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
 import nodemailer from "nodemailer";
+import { GoogleGenAI } from "@google/genai";
 
 dotenv.config();
 
@@ -9,7 +10,61 @@ async function startServer() {
   const app = express();
   const PORT = 3000;
 
-  app.use(express.json());
+  app.use(express.json({ limit: '20mb' })); // Increase limit for images
+
+  // Gemini AI OCR API
+  app.post("/api/ocr", async (req, res) => {
+    const { base64Data, mimeType, prompt, responseSchema } = req.body;
+    
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(500).json({ success: false, error: "GEMINI_API_KEY is not configured on server" });
+    }
+
+    try {
+      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+      
+      const response = await ai.models.generateContent({
+        model: "gemini-3-flash-preview",
+        contents: [
+          {
+            parts: [
+              { inlineData: { data: base64Data, mimeType: mimeType } },
+              { text: prompt }
+            ]
+          }
+        ],
+        config: {
+          responseMimeType: "application/json",
+          responseSchema: responseSchema
+        }
+      });
+
+      let text = response.text || "";
+      
+      // Clean up markdown code blocks if present
+      if (text.includes("```")) {
+        const matches = text.match(/```(?:json)?([\s\S]*?)```/);
+        if (matches && matches[1]) {
+          text = matches[1].trim();
+        }
+      }
+      
+      try {
+        const jsonData = JSON.parse(text);
+        res.json({ success: true, data: jsonData });
+      } catch (parseError) {
+        console.error("JSON Parse Error:", text);
+        res.status(500).json({ success: false, error: "AI returned invalid JSON format", details: text });
+      }
+    } catch (error: any) {
+      console.error("Gemini Server Error:", error);
+      res.status(500).json({ 
+        success: false, 
+        error: error.message || "Failed to process image with AI",
+        details: error.toString()
+      });
+    }
+  });
 
   // Email API
   app.post("/api/send-email", async (req, res) => {
