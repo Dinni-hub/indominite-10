@@ -83,25 +83,25 @@ interface AppFeedback {
   userEmail?: string;
 }
 
-const getNextOrderNumber = async (isFirebaseConfigured: boolean, orders: Order[]) => {
+const getNextOrderNumber = async (isFirebaseConfigured: boolean, orders: Order[], targetDate: Date = new Date()) => {
   let nextNumber = 1;
-  const today = new Date();
   
-  // Create a YYYY-MM-DD string for local timezone
-  const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  // Create a YYYY-MM-DD string for the target date (local timezone)
+  const dateStr = `${targetDate.getFullYear()}-${String(targetDate.getMonth() + 1).padStart(2, '0')}-${String(targetDate.getDate()).padStart(2, '0')}`;
   
-  const todayStart = new Date();
-  todayStart.setHours(0, 0, 0, 0);
+  const dayStart = new Date(targetDate);
+  dayStart.setHours(0, 0, 0, 0);
+  const dayEnd = new Date(targetDate);
+  dayEnd.setHours(23, 59, 59, 999);
 
   console.log("Generating next order number for:", dateStr);
 
   const getLocalNextNumber = () => {
     const todayOrders = orders.filter(o => {
-      // Pastikan timestamp valid sebelum membandingkan
       if (!o.timestamp) return false;
       const orderTime = o.timestamp instanceof Date ? o.timestamp : 
                         (typeof (o.timestamp as any).toDate === 'function' ? (o.timestamp as any).toDate() : new Date(o.timestamp));
-      return !isNaN(orderTime.getTime()) && orderTime >= todayStart;
+      return !isNaN(orderTime.getTime()) && orderTime >= dayStart && orderTime <= dayEnd;
     });
     if (todayOrders.length > 0) {
       const maxOrderNumber = Math.max(...todayOrders.map(o => {
@@ -121,9 +121,10 @@ const getNextOrderNumber = async (isFirebaseConfigured: boolean, orders: Order[]
         const counterDoc = await transaction.get(counterRef);
         
         if (!counterDoc.exists()) {
-          // Jika belum ada pesanan sama sekali hari ini, mulai dari 1.
-          // Kita tidak mengambil dari getLocalNextNumber() untuk mencegah customer mereset ke 1.
-          const startNum = 1;
+          // If no orders yet for this date, try to find the max from existing orders first 
+          // to prevent resetting if the counter doc was deleted but orders exist.
+          const currentMax = getLocalNextNumber() - 1;
+          const startNum = Math.max(0, currentMax) + 1;
           transaction.set(counterRef, { count: startNum });
           return startNum;
         }
@@ -136,17 +137,14 @@ const getNextOrderNumber = async (isFirebaseConfigured: boolean, orders: Order[]
       nextNumber = newNum;
     } catch (err) {
       console.error("Error with transaction for order number:", err);
-      // Jika terjadi error koneksi, beri nomor acak sementara (90-99) untuk menghindari bentrok / double
-      nextNumber = Math.floor(Math.random() * 10) + 90; 
+      // Fallback to local calculation instead of random jump
+      nextNumber = getLocalNextNumber();
     }
   } else {
-    // Mode Lokal
     nextNumber = getLocalNextNumber();
   }
   
-  const finalNum = nextNumber.toString().padStart(2, '0');
-  console.log("Final next order number determined:", finalNum);
-  return finalNum;
+  return nextNumber.toString().padStart(2, '0');
 };
 
 const OWNER_WHATSAPP_NUMBER = '628123456789'; // GANTI DENGAN NOMOR WA OWNER (Gunakan kode negara, misal 628...)
@@ -2375,79 +2373,8 @@ function OwnerScreen({
     localStorage.setItem('owner_active_tab', activeTab);
   }, [activeTab]);
 
-  // One-time un-gapper for today's orders (Auto-Healer)
-  useEffect(() => {
-    if (!isFirebaseConfigured || orders.length === 0) return;
-    
-    // Check if we already healed today to prevent infinite loops
-    const today = new Date();
-    const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
-    const lastHealed = sessionStorage.getItem('last_healed_date');
-    if (lastHealed === dateStr) return;
-
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-
-    const todayValidOrders = orders.filter(o => {
-      if (!o.timestamp) return false;
-      const orderTime = o.timestamp instanceof Date ? o.timestamp : 
-                        (typeof (o.timestamp as any).toDate === 'function' ? (o.timestamp as any).toDate() : new Date(o.timestamp));
-      return !isNaN(orderTime.getTime()) && orderTime >= todayStart && !o.isDeleted;
-    }).sort((a, b) => {
-      // Sort oldest to newest for chronological re-numbering
-      const timeA = a.timestamp instanceof Date ? a.timestamp.getTime() : new Date(a.timestamp).getTime();
-      const timeB = b.timestamp instanceof Date ? b.timestamp.getTime() : new Date(b.timestamp).getTime();
-      return timeA - timeB;
-    });
-
-    if (todayValidOrders.length > 0) {
-      let needsHealing = false;
-      let expectedNum = 1;
-      
-      // Check for strictly contiguous sequence
-      for (const order of todayValidOrders) {
-        const cleanVal = order.orderNumber ? parseInt(order.orderNumber.toString().replace(/[^0-9]/g, ''), 10) : 0;
-        if (cleanVal !== expectedNum) {
-          needsHealing = true;
-          break;
-        }
-        expectedNum++;
-      }
-
-      if (needsHealing) {
-        console.log("Gaps detected in today's order numbers! Auto-healing...");
-        const healOrders = async () => {
-          try {
-            const batchObj = writeBatch(db);
-            let nextNum = 1;
-
-            for (const order of todayValidOrders) {
-              if (order.firebaseKey) {
-                const ref = doc(db, 'orders', order.firebaseKey);
-                const stringNum = nextNum.toString().padStart(2, '0');
-                batchObj.update(ref, { orderNumber: stringNum });
-              }
-              nextNum++;
-            }
-
-            // Also reset the counter strictly to the new max
-            const counterRef = doc(db, 'counters', dateStr);
-            batchObj.set(counterRef, { count: nextNum - 1 });
-
-            await batchObj.commit();
-            console.log("Successfully healed order numbers");
-            sessionStorage.setItem('last_healed_date', dateStr);
-            showNotification("Sistem merapikan urutan nomor nota yang lompat.");
-          } catch (err) {
-            console.error("Failed to auto-heal order numbers", err);
-          }
-        };
-        healOrders();
-      } else {
-        sessionStorage.setItem('last_healed_date', dateStr);
-      }
-    }
-  }, [orders, isFirebaseConfigured, showNotification]);
+  // One-time un-gapper removed as it causes confusion in multi-user environment
+  // and affects existing receipts already given to customers.
 
   const [viewDetail, setViewDetail] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
@@ -2758,11 +2685,29 @@ function OwnerScreen({
           
           if (isFirebaseConfigured) {
             try {
-              // Update daily counter to prevent overlaps after import
+              // We rely on the periodic sync logic to fix counters if needed, 
+              // or the target orders' dates to handle sequentiality correctly.
+              // We don't blindly update today's counter here unless we know for sure it's for today.
               const today = new Date();
               const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
-              const counterRef = doc(db, 'counters', dateStr);
-              await setDoc(counterRef, { count: currentOrderNum - 1 }, { merge: true });
+              
+              // Only update if we know there were orders for today in the import
+              const hasTodayOrders = ordersArray.some(c => {
+                const cDate = c.timestamp instanceof Date ? c.timestamp : new Date(c.timestamp);
+                return cDate.toDateString() === today.toDateString();
+              });
+
+              if (hasTodayOrders) {
+                const todayMax = Math.max(...ordersArray
+                  .filter(c => {
+                    const cDate = c.timestamp instanceof Date ? c.timestamp : new Date(c.timestamp);
+                    return cDate.toDateString() === today.toDateString();
+                  })
+                  .map((_, i) => (parseInt(initialOrderNumStr, 10) || 1) + i)
+                );
+                const counterRef = doc(db, 'counters', dateStr);
+                await setDoc(counterRef, { count: todayMax }, { merge: true });
+              }
             } catch (err) {
               console.error("Failed to update counter after import", err);
             }
@@ -3268,7 +3213,7 @@ function OwnerScreen({
       }
     }
     
-    const orderNumber = await getNextOrderNumber(isFirebaseConfigured, orders);
+    const orderNumber = await getNextOrderNumber(isFirebaseConfigured, orders, adjDate);
 
     const newOrder: Order = {
       id: `ADJ-${Date.now()}`,
@@ -3563,7 +3508,8 @@ function OwnerScreen({
       
       setManualOrderError(null);
       
-      const orderNumber = await getNextOrderNumber(isFirebaseConfigured, orders);
+      const customDate = manualOrderDate ? new Date(manualOrderDate) : new Date();
+      const orderNumber = await getNextOrderNumber(isFirebaseConfigured, orders, customDate);
 
       const newOrder: Order = {
         id: `MANUAL-${Date.now()}`,
@@ -3573,7 +3519,7 @@ function OwnerScreen({
         paymentMethod: manualOrderPaymentMethod,
         items: currentItems,
         total: parseInt(manualOrderTotal),
-        timestamp: new Date(manualOrderDate),
+        timestamp: customDate,
         status: 'selesai',
         paymentStatus: 'lunas',
         isManual: true,
@@ -4333,7 +4279,16 @@ function OwnerScreen({
                   </span>
                 </div>
                 <div className="space-y-3">
-                  {orders.filter(o => o.status !== 'selesai' && o.status !== 'dibatalkan' && !o.isDeleted).map((order, idx) => (
+                  {orders.filter(o => o.status !== 'selesai' && o.status !== 'dibatalkan' && !o.isDeleted)
+                    .sort((a, b) => {
+                      const numA = parseInt(a.orderNumber || '0', 10);
+                      const numB = parseInt(b.orderNumber || '0', 10);
+                      if (numA !== numB && !isNaN(numA) && !isNaN(numB)) return numB - numA;
+                      const timeA = a.timestamp instanceof Date ? a.timestamp : new Date(a.timestamp);
+                      const timeB = b.timestamp instanceof Date ? b.timestamp : new Date(b.timestamp);
+                      return timeB.getTime() - timeA.getTime();
+                    })
+                    .map((order, idx) => (
                     <div key={order.firebaseKey || `${order.id}-${order.sessionId || idx}`} className="bg-white p-6 rounded-[2rem] border border-[#3D2B1F]/5 shadow-sm flex flex-col gap-4 min-h-[250px]">
                       <div className="flex justify-center items-center relative border-b border-[#3D2B1F]/5 pb-3">
                         <div className="text-center">
@@ -4415,16 +4370,21 @@ function OwnerScreen({
 
                             return (
                               <>
-                                {mains.map((item, idx) => (
-                                  <div key={`main-${idx}`} className="mb-2 last:mb-0">
-                                    <div className="flex justify-between items-start">
-                                      <p className="text-sm font-bold text-[#3D2B1F]">{item.item.name} - {item.quantity}</p>
-                                      <span className="text-sm font-bold text-[#3D2B1F]">
-                                        Rp {(item.item.priceNum || parseInt(item.item.price?.toString().replace(/[^0-9]/g, '') || '0') || 0).toLocaleString()}
-                                      </span>
+                                {mains.map((item, idx) => {
+                                  const uPrice = (item.item.priceNum || parseInt(item.item.price?.toString().replace(/[^0-9]/g, '') || '0') || 0);
+                                  return (
+                                    <div key={`main-${idx}`} className="mb-2 last:mb-0">
+                                      <div className="flex justify-between items-start">
+                                        <p className="text-sm font-bold text-[#3D2B1F]">
+                                          {item.item.name} - {item.quantity}
+                                        </p>
+                                        <span className="text-sm font-bold text-[#3D2B1F]">
+                                          Rp {(uPrice * item.quantity).toLocaleString('id-ID')}
+                                        </span>
+                                      </div>
                                     </div>
-                                  </div>
-                                ))}
+                                  );
+                                })}
                                 
                                 {Object.keys(addonsMap).length > 0 && (
                                   <div className="mt-3 pt-3 border-t border-[#3D2B1F]/5">
@@ -4434,9 +4394,11 @@ function OwnerScreen({
                                         const tPrice = getToppingPrice(name);
                                         const cleanName = name.split('+')[0].split('Rp')[0].trim();
                                         return (
-                                          <div key={name} className="flex justify-between items-center text-[11px] text-[#4A3728]">
-                                            <span>{cleanName} - {count}</span>
-                                            <span className="font-bold">Rp {(tPrice * count).toLocaleString()}</span>
+                                          <div key={name} className="flex justify-between items-center text-sm font-bold text-[#3D2B1F]">
+                                            <span>
+                                              {cleanName} - {count}
+                                            </span>
+                                            <span className="font-bold">Rp {(tPrice * count).toLocaleString('id-ID')}</span>
                                           </div>
                                         );
                                       })}
@@ -4614,16 +4576,21 @@ function OwnerScreen({
 
                             return (
                               <>
-                                {mains.map((item, idx) => (
-                                  <div key={`main-${idx}`} className="mb-2 last:mb-0">
-                                    <div className="flex justify-between items-start">
-                                      <p className="text-sm font-bold text-[#3D2B1F]">{item.item.name} - {item.quantity}</p>
-                                      <span className="text-sm font-bold text-[#3D2B1F]">
-                                        Rp {(item.item.priceNum || parseInt(item.item.price?.toString().replace(/[^0-9]/g, '') || '0') || 0).toLocaleString()}
-                                      </span>
+                                {mains.map((item, idx) => {
+                                  const uPrice = (item.item.priceNum || parseInt(item.item.price?.toString().replace(/[^0-9]/g, '') || '0') || 0);
+                                  return (
+                                    <div key={`main-${idx}`} className="mb-2 last:mb-0">
+                                      <div className="flex justify-between items-start">
+                                        <p className="text-sm font-bold text-[#3D2B1F]">
+                                          {item.item.name} - {item.quantity}
+                                        </p>
+                                        <span className="text-sm font-bold text-[#3D2B1F]">
+                                          Rp {(uPrice * item.quantity).toLocaleString('id-ID')}
+                                        </span>
+                                      </div>
                                     </div>
-                                  </div>
-                                ))}
+                                  );
+                                })}
                                 
                                 {Object.keys(addonsMap).length > 0 && (
                                   <div className="mt-3 pt-3 border-t border-[#3D2B1F]/5">
@@ -4633,9 +4600,11 @@ function OwnerScreen({
                                         const tPrice = getToppingPrice(name);
                                         const cleanName = name.split('+')[0].split('Rp')[0].trim();
                                         return (
-                                          <div key={name} className="flex justify-between items-center text-[11px] text-[#4A3728]">
-                                            <span>{cleanName} - {count}</span>
-                                            <span className="font-bold">Rp {(tPrice * count).toLocaleString()}</span>
+                                          <div key={name} className="flex justify-between items-center text-sm font-bold text-[#3D2B1F]">
+                                            <span>
+                                              {cleanName} - {count}
+                                            </span>
+                                            <span className="font-bold">Rp {(tPrice * count).toLocaleString('id-ID')}</span>
                                           </div>
                                         );
                                       })}
@@ -5300,16 +5269,21 @@ function OwnerScreen({
 
                               return (
                                 <>
-                                  {mains.map((item, idx) => (
-                                    <div key={`main-${idx}`} className="mb-4 last:mb-0">
-                                      <div className="flex justify-between items-start">
-                                        <p className="text-sm font-bold text-[#3D2B1F] leading-tight flex-1 pr-4">{item.item.name} - {item.quantity}</p>
-                                        <span className="text-sm font-bold text-[#3D2B1F] whitespace-nowrap">
-                                          Rp {(item.item.priceNum || parseInt(item.item.price?.toString().replace(/[^0-9]/g, '') || '0') || 0).toLocaleString('id-ID')}
-                                        </span>
+                                  {mains.map((item, idx) => {
+                                    const uPrice = (item.item.priceNum || parseInt(item.item.price?.toString().replace(/[^0-9]/g, '') || '0') || 0);
+                                    return (
+                                      <div key={`main-${idx}`} className="mb-4 last:mb-0">
+                                        <div className="flex justify-between items-start">
+                                          <p className="text-sm font-bold text-[#3D2B1F] leading-tight flex-1 pr-4">
+                                            {item.item.name} - {item.quantity}
+                                          </p>
+                                          <span className="text-sm font-bold text-[#3D2B1F] whitespace-nowrap">
+                                            Rp {(uPrice * item.quantity).toLocaleString('id-ID')}
+                                          </span>
+                                        </div>
                                       </div>
-                                    </div>
-                                  ))}
+                                    );
+                                  })}
                                   
                                   {Object.keys(addonsMap).length > 0 && (
                                     <div className="mt-4 pt-4 border-t border-[#3D2B1F]/5">
@@ -5319,9 +5293,11 @@ function OwnerScreen({
                                           const tPrice = getToppingPrice(name);
                                           const cleanName = name.split('+')[0].split('Rp')[0].trim();
                                           return (
-                                            <div key={name} className="flex justify-between items-center text-[11px] text-[#3D2B1F]/50 font-medium tracking-tight">
-                                              <span>{cleanName} - {count}</span>
-                                              <span className="text-[#3D2B1F]/60">Rp {(tPrice * count).toLocaleString('id-ID')}</span>
+                                            <div key={name} className="flex justify-between items-center text-sm font-bold text-[#3D2B1F] tracking-tight">
+                                              <span>
+                                                {cleanName} - {count}
+                                              </span>
+                                              <span className="font-bold">Rp {(tPrice * count).toLocaleString('id-ID')}</span>
                                             </div>
                                           );
                                         })}
@@ -6676,12 +6652,17 @@ function OrderHistoryCard({ order, onRateOrder, onDeleteOrder }: { key?: string 
                 {mains.map((item, idx) => {
                   const basePriceNum = item.item.priceNum || parseInt(item.item.price?.replace(/[^0-9]/g, '') || '0') || 0;
                   const displayBasePrice = basePriceNum || ((item.totalPrice / item.quantity) - (item.toppings || []).reduce((acc: number, t: string) => acc + getToppingPrice(t), 0));
+                  const uPrice = Math.round(displayBasePrice || (item.totalPrice / item.quantity));
                   
                   return (
                     <div key={`main-${idx}`} className="mb-4 last:mb-0">
                       <div className="flex justify-between items-center">
-                        <span className="text-sm text-[#3D2B1F] font-bold leading-tight flex-1 pr-4">{item.item.name} - {item.quantity}</span>
-                        <span className="text-sm text-[#3D2B1F] font-bold whitespace-nowrap">Rp {Math.round(displayBasePrice || (item.totalPrice / item.quantity)).toLocaleString('id-ID')}</span>
+                        <span className="text-sm text-[#3D2B1F] font-bold leading-tight flex-1 pr-4">
+                          {item.item.name} - {item.quantity}
+                        </span>
+                        <span className="text-sm text-[#3D2B1F] font-bold whitespace-nowrap">
+                          Rp {(uPrice * item.quantity).toLocaleString('id-ID')}
+                        </span>
                       </div>
                     </div>
                   );
@@ -6695,9 +6676,11 @@ function OrderHistoryCard({ order, onRateOrder, onDeleteOrder }: { key?: string 
                         const tPrice = getToppingPrice(name);
                         const cleanName = name.split('+')[0].split('Rp')[0].trim();
                         return (
-                          <div key={name} className="flex justify-between items-center text-[11px] text-[#3D2B1F]/50 font-medium tracking-tight">
-                            <span>{cleanName} - {count}</span>
-                            <span className="text-[#3D2B1F]/60">Rp {(tPrice * count).toLocaleString('id-ID')}</span>
+                          <div key={name} className="flex justify-between items-center text-sm font-bold text-[#3D2B1F] tracking-tight">
+                            <span>
+                              {cleanName} - {count}
+                            </span>
+                            <span className="font-bold">Rp {(tPrice * count).toLocaleString('id-ID')}</span>
                           </div>
                         );
                       })}
@@ -6710,24 +6693,20 @@ function OrderHistoryCard({ order, onRateOrder, onDeleteOrder }: { key?: string 
         </div>
       </div>
       <div className="mb-4">
-        <div className="flex justify-between items-center bg-[#FAF9F6] p-5 rounded-[1.5rem] border border-[#D4AF37]/10 shadow-sm">
-          <span className="text-xs font-bold text-[#3D2B1F]/50">Total pembayaran</span>
-          <span className="text-2xl font-black text-[#3D2B1F]">Rp. {(order.total || 0).toLocaleString('id-ID')}</span>
+        <div className="flex flex-col gap-3 bg-[#FAF9F6] p-5 rounded-[1.5rem] border border-[#D4AF37]/10 shadow-sm">
+          {order.isManual && order.customerName === "Dokumen Rekap" && (
+             <span className="text-xs font-bold text-[#3D2B1F]/60">Upload Dokumen/Gambar Manual</span>
+          )}
+          <div className="flex justify-between items-center">
+            <span className="text-[10px] font-bold uppercase tracking-[0.1em] text-[#3D2B1F]/50">Total Pembayaran</span>
+            <span className="text-2xl font-black text-[#3D2B1F] tracking-tight">Rp {(order.total || 0).toLocaleString('id-ID')}</span>
+          </div>
         </div>
       </div>
-      <div className="text-xs text-[#3D2B1F]/70 mb-4">
-        {order.isManual && order.customerName === "Dokumen Rekap" ? (
-          <p className="font-bold mb-1">Upload Dokumen/Gambar Manual</p>
-        ) : (
-          <>
-            <p>Alamat: {order.customerAddress || '-'}</p>
-            <p>Pembayaran: {order.paymentMethod || '-'}</p>
-          </>
-        )}
-        <p className="font-bold mt-1">Total: Rp {(order.total || 0).toLocaleString()}</p>
-        
-        {(order.attachmentUrl || order.fileUrl) && (
-          <div className="mt-3 space-y-3">
+      
+      {((order.attachmentUrl || order.fileUrl) && (
+        <div className="mb-4 text-xs text-[#3D2B1F]/70">
+          <div className="space-y-3">
             <div className="flex items-center gap-2 mb-1">
               <Paperclip size={12} className="text-[#3D2B1F]/40" />
               <span className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">Lampiran</span>
@@ -6756,8 +6735,8 @@ function OrderHistoryCard({ order, onRateOrder, onDeleteOrder }: { key?: string 
               <span className="font-bold text-xs">Unduh {order.attachmentType === 'image' ? 'Gambar' : 'Berkas'}</span>
             </button>
           </div>
-        )}
-      </div>
+        </div>
+      ))}
 
       {order.status === 'selesai' && (
         <div className="mt-4 pt-4 border-t border-[#3D2B1F]/10">
@@ -7159,7 +7138,16 @@ function HomeScreen({
           
           {orders.filter(o => (o.status === 'selesai' || o.status === 'dibatalkan') && (o.customerName === customerName || (currentUser && o.uid === currentUser.uid) || (currentUser && o.customerEmail === currentUser.email))).length > 0 ? (
             <div className="space-y-4">
-              {orders.filter(o => (o.status === 'selesai' || o.status === 'dibatalkan') && (o.customerName === customerName || (currentUser && o.uid === currentUser.uid) || (currentUser && o.customerEmail === currentUser.email))).map((order, idx) => (
+              {[...orders.filter(o => (o.status === 'selesai' || o.status === 'dibatalkan') && (o.customerName === customerName || (currentUser && o.uid === currentUser.uid) || (currentUser && o.customerEmail === currentUser.email)))]
+                .sort((a, b) => {
+                  const numA = parseInt(a.orderNumber || '0', 10);
+                  const numB = parseInt(b.orderNumber || '0', 10);
+                  if (numA !== numB && !isNaN(numA) && !isNaN(numB)) return numB - numA;
+                  const timeA = a.timestamp instanceof Date ? a.timestamp : new Date(a.timestamp);
+                  const timeB = b.timestamp instanceof Date ? b.timestamp : new Date(b.timestamp);
+                  return timeB.getTime() - timeA.getTime();
+                })
+                .map((order, idx) => (
                 <OrderHistoryCard key={order.firebaseKey || `${order.id}-${order.sessionId || idx}`} order={order} onRateOrder={onRateOrder} onDeleteOrder={onDeleteOrder} />
               ))}
             </div>
@@ -8224,7 +8212,14 @@ function DetailScreen({ item, onBack, onAddToCart, onBuyNow }: { item: any, onBa
 function OrdersScreen({ onBack, onGoHome, orders, cart, customerName, currentUser, onRateOrder }: { onBack: () => void, onGoHome: (tab?: string) => void, orders: Order[], cart?: CartItem[], customerName: string, currentUser: any, onRateOrder: (orderId: string, rating: number, feedback: string) => void }) {
   const [now, setNow] = useState(Date.now());
   // Force editor sync
-  const activeOrders = orders.filter(o => o.status !== 'selesai' && o.status !== 'dibatalkan' && (o.customerName === customerName || (currentUser && o.uid === currentUser.uid) || (currentUser && o.customerEmail === currentUser.email)));
+  const activeOrders = [...orders.filter(o => o.status !== 'selesai' && o.status !== 'dibatalkan' && (o.customerName === customerName || (currentUser && o.uid === currentUser.uid) || (currentUser && o.customerEmail === currentUser.email)))].sort((a, b) => {
+    const numA = parseInt(a.orderNumber || '0', 10);
+    const numB = parseInt(b.orderNumber || '0', 10);
+    if (numA !== numB && !isNaN(numA) && !isNaN(numB)) return numB - numA;
+    const timeA = a.timestamp instanceof Date ? a.timestamp : new Date(a.timestamp);
+    const timeB = b.timestamp instanceof Date ? b.timestamp : new Date(b.timestamp);
+    return timeB.getTime() - timeA.getTime();
+  });
   const cancelledOrders = orders.filter(o => o.status === 'dibatalkan' && (o.customerName === customerName || (currentUser && o.uid === currentUser.uid) || (currentUser && o.customerEmail === currentUser.email)));
   const completedOrders = orders.filter(o => o.status === 'selesai' && (o.customerName === customerName || (currentUser && o.uid === currentUser.uid) || (currentUser && o.customerEmail === currentUser.email)));
   const hasActiveOrder = activeOrders.length > 0;
@@ -8358,10 +8353,7 @@ function OrdersScreen({ onBack, onGoHome, orders, cart, customerName, currentUse
                           <div className="flex justify-between items-center mb-4">
                             <div className="flex flex-col">
                                <p className="text-xs font-bold text-[#3D2B1F] uppercase tracking-widest">Detail Pesanan</p>
-                              <p className="text-xs text-[#3D2B1F]/60 font-bold">{order.timestamp instanceof Date ? order.timestamp.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) : new Date(order.timestamp).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}</p>
                               <p className="text-sm font-bold text-[#3D2B1F] mt-1">{order.customerName}</p>
-                              <p className="text-xs text-[#3D2B1F]/70">{order.customerPhone}</p>
-                              <p className="text-xs text-[#3D2B1F]/70 mt-1">{order.customerAddress}</p>
                             </div>
                           </div>
                           <div className="space-y-4">
@@ -8390,10 +8382,6 @@ function OrdersScreen({ onBack, onGoHome, orders, cart, customerName, currentUse
                           </div>
                           
                           <div className="mt-4 pt-4 border-t border-[#3D2B1F]/5 space-y-2">
-                            <div className="flex justify-between items-center">
-                              <span className="text-xs font-bold text-[#3D2B1F]/60 uppercase tracking-widest">Metode Pembayaran</span>
-                              <span className="text-xs font-bold text-[#3D2B1F]">{order.paymentMethod}</span>
-                            </div>
                             <div className="flex justify-between items-center">
                               <span className="text-xs font-bold text-[#3D2B1F]/60 uppercase tracking-widest">Total Pembayaran</span>
                               <span className="text-lg font-sans font-bold text-[#3D2B1F]">Rp {(order.total || 0).toLocaleString()}</span>
