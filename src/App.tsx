@@ -39,6 +39,7 @@ interface CartItem {
   item: any;
   quantity: number;
   toppings: string[];
+  accumulatedToppings?: string[];
   totalPrice: number;
   notes?: string;
 }
@@ -73,6 +74,25 @@ interface Order {
   attachmentName?: string;
   fileUrl?: string;
 }
+
+export const getSequentialOrderNumber = (order: Order, orders: Order[]) => {
+  const orderDateStr = (order.timestamp instanceof Date ? order.timestamp : new Date(order.timestamp)).toDateString();
+  const sameDayOrders = orders.filter(o => {
+    if (o.isDeleted) return false;
+    const isSameDay = (o.timestamp instanceof Date ? o.timestamp : new Date(o.timestamp)).toDateString() === orderDateStr;
+    return isSameDay;
+  });
+  
+  sameDayOrders.sort((a,b) => {
+    const timeA = a.timestamp instanceof Date ? a.timestamp : new Date(a.timestamp);
+    const timeB = b.timestamp instanceof Date ? b.timestamp : new Date(b.timestamp);
+    return timeA.getTime() - timeB.getTime();
+  });
+
+  const index = sameDayOrders.findIndex(o => (o.firebaseKey && o.firebaseKey === order.firebaseKey) || o.id === order.id);
+  if (index === -1) return "01";
+  return String(index + 1).padStart(2, '0');
+};
 
 interface AppFeedback {
   id?: string;
@@ -115,30 +135,39 @@ const getNextOrderNumber = async (isFirebaseConfigured: boolean, orders: Order[]
   };
 
   if (isFirebaseConfigured) {
-    try {
-      const counterRef = doc(db, 'counters', dateStr);
-      const newNum = await runTransaction(db, async (transaction) => {
-        const counterDoc = await transaction.get(counterRef);
-        
-        if (!counterDoc.exists()) {
-          // If no orders yet for this date, try to find the max from existing orders first 
-          // to prevent resetting if the counter doc was deleted but orders exist.
-          const currentMax = getLocalNextNumber() - 1;
-          const startNum = Math.max(0, currentMax) + 1;
-          transaction.set(counterRef, { count: startNum });
-          return startNum;
-        }
+    let retries = 0;
+    while (retries < 5) {
+      try {
+        const counterRef = doc(db, 'counters', dateStr);
+        const newNum = await runTransaction(db, async (transaction) => {
+          const counterDoc = await transaction.get(counterRef);
+          
+          if (!counterDoc.exists()) {
+            const currentMax = getLocalNextNumber() - 1;
+            const startNum = Math.max(0, currentMax) + 1;
+            transaction.set(counterRef, { count: startNum });
+            return startNum;
+          }
 
-        const currentCount = counterDoc.data().count || 0;
-        const newCount = currentCount + 1;
-        transaction.update(counterRef, { count: newCount });
-        return newCount;
-      });
-      nextNumber = newNum;
-    } catch (err) {
-      console.error("Error with transaction for order number:", err);
-      // Fallback to local calculation instead of random jump
-      nextNumber = getLocalNextNumber();
+          const currentCount = counterDoc.data().count || 0;
+          const newCount = currentCount + 1;
+          transaction.update(counterRef, { count: newCount });
+          return newCount;
+        });
+        nextNumber = newNum;
+        break; // Success, exit retry loop
+      } catch (err: any) {
+        retries++;
+        console.error(`Error with transaction for order number (Attempt ${retries}):`, err);
+        if (retries >= 5) {
+          // If all retries fail, check if we can safely calculate locally.
+          // Fallback to local calculation only after max retries
+          nextNumber = getLocalNextNumber();
+        } else {
+          // Wait before retrying, increasing delay each time
+          await new Promise(resolve => setTimeout(resolve, 1500 * retries));
+        }
+      }
     }
   } else {
     nextNumber = getLocalNextNumber();
@@ -189,8 +218,9 @@ const getGroupedItems = (items: CartItem[]) => {
     if (existing) {
       existing.quantity += item.quantity;
       existing.totalPrice += item.totalPrice;
+      existing.accumulatedToppings = [...(existing.accumulatedToppings || existing.toppings || []), ...(item.toppings || [])];
     } else {
-      grouped.push({ ...item, toppings: [...(item.toppings || [])] });
+      grouped.push({ ...item, toppings: [...(item.toppings || [])], accumulatedToppings: [...(item.toppings || [])] });
     }
   });
   return grouped;
@@ -598,7 +628,18 @@ const generateReceiptText = (order: Order) => {
       if (!cart || !cart.item) return;
       text += `- ${cart.item.name} x${cart.quantity}\n`;
       if (cart.toppings && cart.toppings.length > 0) {
-        text += `  Add on: ${cart.toppings.join(', ')}\n`;
+        const tMap = cart.toppings.reduce((acc: any, t: string) => {
+          acc[t] = (acc[t] || 0) + 1;
+          return acc;
+        }, {});
+        const isTelurGulung = cart.item.name.toLowerCase().includes('telur gulung');
+        const formattedToppings = Object.entries(tMap).map(([name, count]: [string, any]) => {
+            const isSaus = name.toLowerCase().includes('saus') || name.toLowerCase().includes('sambal') || name.toLowerCase().includes('tomat');
+            const cleanName = name.split('+')[0].split('Rp')[0].trim();
+            if (isSaus) { return cleanName; }
+            return `${cleanName} x${count}`;
+        });
+        text += `  Add on: ${formattedToppings.join(', ')}\n`;
       }
       if (cart.notes) {
         text += `  Catatan: ${cart.notes}\n`;
@@ -620,12 +661,12 @@ const getLocalStorageItem = (key: string, defaultValue: string) => {
   }
 };
 
-const OWNER_EMAIL = 'indominite@gmail.com';
+const OWNER_EMAILS = ['indominite@gmail.com', 'innanifiddinillah@gmail.com'];
 
 const isOwnerEmail = (email: string | null | undefined) => {
   if (!email) return false;
   const e = email.toLowerCase();
-  return e === OWNER_EMAIL.toLowerCase();
+  return OWNER_EMAILS.includes(e);
 };
 
 const parseDateString = (dateStr: string) => {
@@ -807,7 +848,6 @@ export default function App() {
         } catch (error) {
           if(error instanceof Error && error.message.includes('the client is offline')) {
             console.error("Please check your Firebase configuration. ");
-            showNotification("Koneksi Firebase gagal. Harap cek konfigurasi.");
           }
         }
       }
@@ -875,7 +915,7 @@ export default function App() {
           if (user.isAnonymous && isFirebaseConfigured) {
             setDoc(doc(db, 'owner_sessions', user.uid), {
               secret: 'IndominiteSecret2026',
-              email: OWNER_EMAIL,
+              email: OWNER_EMAILS[0],
               timestamp: serverTimestamp()
             }).catch(e => console.error("Auto-session creation failed", e));
           }
@@ -1613,7 +1653,6 @@ export default function App() {
     setCart([]);
     setView('orders');
     showNotification("Pesanan berhasil dikirim!");
-    setShowAppFeedbackModal(true);
     setTimeout(() => {
       isPlacingOrderRef.current = false;
     }, 1000);
@@ -1635,7 +1674,18 @@ export default function App() {
     cart.forEach(cartItem => {
       combinedText += `- ${cartItem.item.name} x${cartItem.quantity}\n`;
       if (cartItem.toppings && cartItem.toppings.length > 0) {
-        combinedText += `  Add on: ${cartItem.toppings.join(', ')}\n`;
+        const tMap = cartItem.toppings.reduce((acc: any, t: string) => {
+          acc[t] = (acc[t] || 0) + 1;
+          return acc;
+        }, {});
+        const isTelurGulung = cartItem.item.name.toLowerCase().includes('telur gulung');
+        const formattedToppings = Object.entries(tMap).map(([name, count]: [string, any]) => {
+            const isSaus = name.toLowerCase().includes('saus') || name.toLowerCase().includes('sambal') || name.toLowerCase().includes('tomat');
+            const cleanName = name.split('+')[0].split('Rp')[0].trim();
+            if (isSaus) { return cleanName; }
+            return `${cleanName} x${count}`;
+        });
+        combinedText += `  Add on: ${formattedToppings.join(', ')}\n`;
       }
       if (cartItem.notes) {
         combinedText += `  Catatan: ${cartItem.notes}\n`;
@@ -2111,7 +2161,7 @@ export default function App() {
             customerEmail={customerEmail}
             onCheckout={() => setView('checkout')} 
             onSelectItem={handleSelectItem}
-            hasActiveOrder={orders.some(o => o.customerName === customerName && o.status !== 'selesai')}
+            hasActiveOrder={orders.some(o => !o.isDeleted && o.status !== 'selesai' && o.status !== 'dibatalkan' && (o.customerName === customerName || (currentUser && o.uid === currentUser.uid) || (currentUser && o.customerEmail === currentUser.email)))}
             activeTab={homeActiveTab}
             setActiveTab={setHomeActiveTab}
             activeCategory={homeActiveCategory}
@@ -2135,7 +2185,7 @@ export default function App() {
                 if (currentUser?.isAnonymous && isFirebaseConfigured) {
                   setDoc(doc(db, 'owner_sessions', currentUser.uid), {
                     secret: 'IndominiteSecret2026',
-                    email: OWNER_EMAIL,
+                    email: OWNER_EMAILS[0],
                     timestamp: serverTimestamp()
                   }).catch(e => console.error("Auto-session on update failed", e));
                 }
@@ -2188,7 +2238,22 @@ export default function App() {
               setTimeout(() => setNotification(null), 3000);
             }}
             onBuyNow={(cartDetails) => {
-              setCart([cartDetails]);
+              setCart(prev => {
+                const existingItemIndex = prev.findIndex(item => 
+                  item.item.id === cartDetails.item.id && 
+                  JSON.stringify([...(item.toppings || [])].sort()) === JSON.stringify([...(cartDetails.toppings || [])].sort()) &&
+                  item.notes === cartDetails.notes
+                );
+                
+                if (existingItemIndex >= 0) {
+                  const newCart = [...prev];
+                  newCart[existingItemIndex].quantity += cartDetails.quantity;
+                  newCart[existingItemIndex].totalPrice += cartDetails.totalPrice;
+                  return newCart;
+                } else {
+                  return [...prev, cartDetails];
+                }
+              });
               setView('checkout');
             }}
           />
@@ -2214,7 +2279,7 @@ export default function App() {
                 if (currentUser?.isAnonymous && isFirebaseConfigured) {
                   setDoc(doc(db, 'owner_sessions', currentUser.uid), {
                     secret: 'IndominiteSecret2026',
-                    email: OWNER_EMAIL,
+                    email: OWNER_EMAILS[0],
                     timestamp: serverTimestamp()
                   }).catch(e => console.error("Auto-session on update failed", e));
                 }
@@ -2236,6 +2301,7 @@ export default function App() {
             currentUser={currentUser}
             cart={cart}
             onRateOrder={handleRateOrder}
+            onNewOrder={() => setShowAppFeedbackModal(true)}
           />
         )}
         <AppFeedbackModal
@@ -2297,14 +2363,25 @@ function WelcomeScreen({ onStart }: { onStart: () => void }) {
 
         {/* Branding Footer */}
         <div className="w-full flex flex-col items-center mb-12">
-          <div className="bg-white rounded-[1.5rem] p-4 w-full max-w-[300px] border border-[#3D2B1F]/10 shadow-sm flex flex-col items-center">
+          <div className="bg-white rounded-[1.5rem] p-4 w-full max-w-[350px] border border-[#3D2B1F]/10 shadow-sm flex flex-col items-center">
             <p className="text-[8px] font-bold uppercase tracking-[0.3em] text-[#3D2B1F]/50 mb-3">Proudly Powered By</p>
-            <div className="flex items-center justify-center gap-8 w-full">
+            <div className="flex items-center justify-center gap-6 w-full">
+              <div className="h-14 w-14 flex items-center justify-center">
+                <img 
+                  src="https://raw.githubusercontent.com/Dinni-hub/logo-istts/main/Logo.png" 
+                  alt="ISTTS Logo" 
+                  className="max-h-full max-w-full object-contain"
+                  style={{ transform: "scale(1.1)" }}
+                  referrerPolicy="no-referrer"
+                />
+              </div>
+              <div className="h-8 w-px bg-[#3D2B1F]/10"></div>
               <div className="h-14 w-14 flex items-center justify-center">
                 <img 
                   src="https://raw.githubusercontent.com/Dinni-hub/logo-ai-campus-bg-putih/main/AI_Campus-removebg-preview.png" 
                   alt="AI Campus Logo" 
-                  className="max-h-full max-w-full object-contain scale-[1.3]"
+                  className="max-h-full max-w-full object-contain"
+                  style={{ transform: "scale(1.5)" }}
                   referrerPolicy="no-referrer"
                 />
               </div>
@@ -2313,7 +2390,8 @@ function WelcomeScreen({ onStart }: { onStart: () => void }) {
                 <img 
                   src="https://raw.githubusercontent.com/Dinni-hub/logo/main/Logo%20MBD.png" 
                   alt="MBD Logo" 
-                  className="max-h-full max-w-full object-contain scale-[1.7]"
+                  className="max-h-full max-w-full object-contain"
+                  style={{ transform: "scale(2.2)" }}
                   referrerPolicy="no-referrer"
                 />
               </div>
@@ -3302,12 +3380,13 @@ function OwnerScreen({
         return activePrice > 0 ? `${tName} +Rp ${activePrice}` : tName;
       });
       pricePerItem = calculateItemPrice(item.name, item.priceNum || 0, formattedToppings);
+      const toppingsTotal = formattedToppings.reduce((acc, t) => acc + getToppingPrice(t), 0);
       
       return {
         item: finalItem,
         quantity: manualOrderItemQuantity,
         toppings: formattedToppings,
-        totalPrice: pricePerItem * manualOrderItemQuantity
+        totalPrice: ((item.priceNum || 0) * manualOrderItemQuantity) + toppingsTotal
       };
     }
 
@@ -3370,8 +3449,8 @@ function OwnerScreen({
             
             if (itemMatched) {
               hasChanges = true;
-              const newPricePerItem = calculateItemPrice(item.item.name, item.item.priceNum || 0, newTops);
-              return { ...item, toppings: newTops, totalPrice: newPricePerItem * item.quantity };
+              const toppingsTotal = newTops.reduce((acc, t) => acc + getToppingPrice(t), 0);
+              return { ...item, toppings: newTops, totalPrice: ((item.item.priceNum || 0) * item.quantity) + toppingsTotal };
             }
             return item;
           });
@@ -4293,7 +4372,7 @@ function OwnerScreen({
                       <div className="flex justify-center items-center relative border-b border-[#3D2B1F]/5 pb-3">
                         <div className="text-center">
                           <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">NOTA PESANAN</p>
-                          <p className="text-lg font-bold text-[#3D2B1F]">#{order.orderNumber || order.id.toString().slice(-4).toUpperCase()}</p>
+                          <p className="text-lg font-bold text-[#3D2B1F]">#{getSequentialOrderNumber(order, orders)}</p>
                         </div>
                         <div className="absolute right-0 flex gap-1">
                           <button 
@@ -4315,11 +4394,11 @@ function OwnerScreen({
                       
                       <div className="flex items-start justify-between border-b border-[#3D2B1F]/5 pb-3">
                         <div className="text-left">
-                          <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">NAMA PELANGGAN</p>
-                          <p className="font-bold text-[#3D2B1F] text-lg">{order.customerName}</p>
+                          <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">INFO PELANGGAN</p>
+                          <p className="font-bold text-[#3D2B1F] text-lg mt-0.5">{order.customerName || 'Pelanggan'}</p>
                           {order.customerPhone && (
-                            <p className="text-xs text-[#3D2B1F]/60 mt-0.5 flex items-center gap-1">
-                              <Phone size={10} /> {order.customerPhone}
+                            <p className="font-bold text-[#3D2B1F]/80 text-sm mt-0.5 flex items-center gap-1">
+                              <Phone size={12} /> {order.customerPhone}
                             </p>
                           )}
                           {order.customerAddress && (
@@ -4329,8 +4408,8 @@ function OwnerScreen({
                           )}
                         </div>
                         <div className="flex flex-col items-end justify-center">
-                          <span className={`text-[10px] font-bold px-2.5 py-1 rounded-lg uppercase tracking-wider ${
-                            order.status === 'diterima' ? 'bg-blue-50 text-blue-600' :
+                          <span className={`text-[10px] font-bold px-3 py-1 rounded-full uppercase tracking-wider ${
+                            order.status === 'diterima' ? 'bg-red-50 text-red-600' :
                             order.status === 'dimasak' ? 'bg-orange-50 text-orange-600' :
                             'bg-purple-50 text-purple-600'
                           }`}>
@@ -4341,7 +4420,7 @@ function OwnerScreen({
 
                       <div className="space-y-4">
                         <div>
-                          <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest mb-1">MENU PESANAN</p>
+                          <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest mb-2">MENU PESANAN</p>
                           {(() => {
                             const grouped = getGroupedItems(order.items);
                             const mains: any[] = [];
@@ -4355,15 +4434,14 @@ function OwnerScreen({
                               if (!isToppingName && !isMenuTambahan) {
                                 mains.push(gi);
                               } else if (isToppingName || isMenuTambahan) {
-                                // If it's Menu Tambahan, we don't add the "Menu Tambahan" name itself, 
-                                // it should have toppings inside gi.toppings that get added below.
                                 if (isToppingName) {
                                   addonsMap[gi.item.name] = (addonsMap[gi.item.name] || 0) + gi.quantity;
                                 }
                               }
-                              if (gi.toppings && gi.toppings.length > 0) {
-                                gi.toppings.forEach(t => {
-                                  addonsMap[t] = (addonsMap[t] || 0) + gi.quantity;
+                              const toppingsSource = gi.accumulatedToppings || gi.toppings;
+                              if (toppingsSource && toppingsSource.length > 0) {
+                                toppingsSource.forEach(t => {
+                                  addonsMap[t] = (addonsMap[t] || 0) + 1;
                                 });
                               }
                             });
@@ -4373,10 +4451,10 @@ function OwnerScreen({
                                 {mains.map((item, idx) => {
                                   const uPrice = (item.item.priceNum || parseInt(item.item.price?.toString().replace(/[^0-9]/g, '') || '0') || 0);
                                   return (
-                                    <div key={`main-${idx}`} className="mb-2 last:mb-0">
+                                    <div key={`main-${idx}`} className="mb-2">
                                       <div className="flex justify-between items-start">
                                         <p className="text-sm font-bold text-[#3D2B1F]">
-                                          {item.item.name} - {item.quantity}
+                                          {item.item.name.toLowerCase()} - {item.quantity}
                                         </p>
                                         <span className="text-sm font-bold text-[#3D2B1F]">
                                           Rp {(uPrice * item.quantity).toLocaleString('id-ID')}
@@ -4386,19 +4464,22 @@ function OwnerScreen({
                                   );
                                 })}
                                 
+                                <div className="border-t border-dashed border-[#3D2B1F]/20 my-2"></div>
+                                
                                 {Object.keys(addonsMap).length > 0 && (
-                                  <div className="mt-3 pt-3 border-t border-[#3D2B1F]/5">
-                                    <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest mb-1.5">add on</p>
+                                  <div className="mb-2">
+                                    <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest mb-1.5">ADD ON :</p>
                                     <div className="space-y-1">
                                       {Object.entries(addonsMap).map(([name, count]) => {
                                         const tPrice = getToppingPrice(name);
-                                        const cleanName = name.split('+')[0].split('Rp')[0].trim();
+                                        const cleanName = name.split('+')[0].split('Rp')[0].trim().toLowerCase();
+                                        const isSaus = cleanName.includes('saus') || cleanName.includes('sambal') || cleanName.includes('tomat');
                                         return (
                                           <div key={name} className="flex justify-between items-center text-sm font-bold text-[#3D2B1F]">
                                             <span>
-                                              {cleanName} - {count}
+                                              {isSaus ? cleanName : `${cleanName} - ${count}`}
                                             </span>
-                                            <span className="font-bold">Rp {(tPrice * count).toLocaleString('id-ID')}</span>
+                                            <span>Rp {(tPrice * count).toLocaleString('id-ID')}</span>
                                           </div>
                                         );
                                       })}
@@ -4408,12 +4489,13 @@ function OwnerScreen({
                               </>
                             );
                           })()}
+                          <div className="border-t border-dashed border-[#3D2B1F]/20 my-2"></div>
                         </div>
                       </div>
 
-                        <div className="space-y-3 pt-2 border-t border-[#3D2B1F]/5">
-                          <div className="flex justify-between items-center">
-                            <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">TOTAL PEMBAYARAN</p>
+                        <div className="space-y-3 pt-1">
+                          <div className="flex justify-between items-center uppercase">
+                            <p className="text-[10px] font-bold text-[#3D2B1F]/40 tracking-widest">TOTAL PEMBAYARAN</p>
                             <p className="text-sm font-bold text-[#3D2B1F]">Rp {(order.total || 0).toLocaleString()}</p>
                           </div>
                           {order.items && Array.isArray(order.items) && order.items.some(i => i.notes) && (
@@ -4499,12 +4581,21 @@ function OwnerScreen({
                     <p className="text-sm text-[#3D2B1F]/40">Belum ada pesanan selesai hari ini.</p>
                   </div>
                 ) : (
-                  orders.filter(o => o.status === 'selesai' && o.timestamp.toDateString() === new Date().toDateString() && !o.isDeleted).map((order, idx) => (
+                  orders.filter(o => o.status === 'selesai' && o.timestamp.toDateString() === new Date().toDateString() && !o.isDeleted)
+                    .sort((a, b) => {
+                      const numA = parseInt(a.orderNumber || '0', 10);
+                      const numB = parseInt(b.orderNumber || '0', 10);
+                      if (numA !== numB && !isNaN(numA) && !isNaN(numB)) return numB - numA; // DESCENDING
+                      const timeA = a.timestamp instanceof Date ? a.timestamp : new Date(a.timestamp);
+                      const timeB = b.timestamp instanceof Date ? b.timestamp : new Date(b.timestamp);
+                      return timeB.getTime() - timeA.getTime(); // DESCENDING
+                    })
+                    .map((order, idx) => (
                     <div key={order.firebaseKey || `${order.id}-${order.sessionId || idx}`} className="bg-white p-6 rounded-[2rem] shadow-sm border border-[#3D2B1F]/5 flex flex-col gap-4">
                       <div className="flex justify-center items-center relative border-b border-[#3D2B1F]/5 pb-3">
                         <div className="text-center">
                           <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">NOTA PESANAN</p>
-                          <p className="text-lg font-bold text-[#3D2B1F]">#{order.orderNumber || order.id.toString().slice(-4).toUpperCase()}</p>
+                          <p className="text-lg font-bold text-[#3D2B1F]">#{getSequentialOrderNumber(order, orders)}</p>
                         </div>
                         <div className="absolute right-0 flex gap-1">
                           <button 
@@ -4526,7 +4617,7 @@ function OwnerScreen({
 
                       <div className="flex items-start justify-between border-b border-[#3D2B1F]/5 pb-3">
                         <div className="text-left">
-                          <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">NAMA PELANGGAN</p>
+                          <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">INFO PELANGGAN</p>
                           <p className="font-bold text-[#3D2B1F] text-lg">{order.customerName}</p>
                           {order.customerPhone && (
                             <p className="text-xs text-[#3D2B1F]/60 mt-0.5 flex items-center gap-1">
@@ -4540,16 +4631,16 @@ function OwnerScreen({
                           )}
                         </div>
                         <div className="text-right flex flex-col items-end justify-center">
-                          <div className="flex items-center justify-end gap-1.5 text-green-600 bg-green-50 px-3 py-1 rounded-lg">
-                            <CheckCircle size={12} fill="currentColor" className="text-green-500" />
+                          <div className="flex items-center justify-end gap-1.5 text-green-600 bg-green-50 px-3 py-1 rounded-full">
+                            <div className="h-1.5 w-1.5 rounded-full bg-green-500"></div>
                             <span className="text-[10px] font-bold uppercase tracking-wider">Selesai</span>
                           </div>
                         </div>
                       </div>
                       
-                      <div className="space-y-3">
+                      <div className="space-y-4">
                         <div>
-                          <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest mb-1">MENU PESANAN</p>
+                          <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest mb-2">MENU PESANAN</p>
                           {(() => {
                             const grouped = getGroupedItems(order.items);
                             const mains: any[] = [];
@@ -4567,9 +4658,10 @@ function OwnerScreen({
                                   addonsMap[gi.item.name] = (addonsMap[gi.item.name] || 0) + gi.quantity;
                                 }
                               }
-                              if (gi.toppings && gi.toppings.length > 0) {
-                                gi.toppings.forEach(t => {
-                                  addonsMap[t] = (addonsMap[t] || 0) + gi.quantity;
+                              const toppingsSource = gi.accumulatedToppings || gi.toppings;
+                              if (toppingsSource && toppingsSource.length > 0) {
+                                toppingsSource.forEach(t => {
+                                  addonsMap[t] = (addonsMap[t] || 0) + 1;
                                 });
                               }
                             });
@@ -4579,10 +4671,10 @@ function OwnerScreen({
                                 {mains.map((item, idx) => {
                                   const uPrice = (item.item.priceNum || parseInt(item.item.price?.toString().replace(/[^0-9]/g, '') || '0') || 0);
                                   return (
-                                    <div key={`main-${idx}`} className="mb-2 last:mb-0">
+                                    <div key={`main-${idx}`} className="mb-2">
                                       <div className="flex justify-between items-start">
                                         <p className="text-sm font-bold text-[#3D2B1F]">
-                                          {item.item.name} - {item.quantity}
+                                          {item.item.name.toLowerCase()} - {item.quantity}
                                         </p>
                                         <span className="text-sm font-bold text-[#3D2B1F]">
                                           Rp {(uPrice * item.quantity).toLocaleString('id-ID')}
@@ -4592,19 +4684,22 @@ function OwnerScreen({
                                   );
                                 })}
                                 
+                                <div className="border-t border-dashed border-[#3D2B1F]/20 my-2"></div>
+                                
                                 {Object.keys(addonsMap).length > 0 && (
-                                  <div className="mt-3 pt-3 border-t border-[#3D2B1F]/5">
-                                    <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest mb-1.5">add on</p>
+                                  <div className="mb-2">
+                                    <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest mb-1.5">ADD ON :</p>
                                     <div className="space-y-1">
                                       {Object.entries(addonsMap).map(([name, count]) => {
                                         const tPrice = getToppingPrice(name);
-                                        const cleanName = name.split('+')[0].split('Rp')[0].trim();
+                                        const cleanName = name.split('+')[0].split('Rp')[0].trim().toLowerCase();
+                                        const isSaus = cleanName.includes('saus') || cleanName.includes('sambal') || cleanName.includes('tomat');
                                         return (
                                           <div key={name} className="flex justify-between items-center text-sm font-bold text-[#3D2B1F]">
                                             <span>
-                                              {cleanName} - {count}
+                                              {isSaus ? cleanName : `${cleanName} - ${count}`}
                                             </span>
-                                            <span className="font-bold">Rp {(tPrice * count).toLocaleString('id-ID')}</span>
+                                            <span>Rp {(tPrice * count).toLocaleString('id-ID')}</span>
                                           </div>
                                         );
                                       })}
@@ -4614,11 +4709,13 @@ function OwnerScreen({
                               </>
                             );
                           })()}
+                          <div className="border-t border-dashed border-[#3D2B1F]/20 my-2"></div>
                         </div>
+                      </div>
 
-                        <div className="space-y-3 pt-2 border-t border-[#3D2B1F]/5">
-                          <div className="flex justify-between items-center">
-                            <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">TOTAL PEMBAYARAN</p>
+                        <div className="space-y-3 pt-1">
+                          <div className="flex justify-between items-center uppercase">
+                            <p className="text-[10px] font-bold text-[#3D2B1F]/40 tracking-widest">TOTAL PEMBAYARAN</p>
                             <p className="text-sm font-bold text-[#3D2B1F]">Rp {(order.total || 0).toLocaleString()}</p>
                           </div>
                           {order.items && Array.isArray(order.items) && order.items.some(i => i.notes) && (
@@ -4661,7 +4758,6 @@ function OwnerScreen({
                             </div>
                           )}
                         </div>
-                      </div>
                     </div>
                   ))
                 )}
@@ -5188,7 +5284,7 @@ function OwnerScreen({
                       <div className="flex justify-center items-center relative border-b border-[#3D2B1F]/5 pb-3">
                         <div className="text-center">
                           <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">NOTA PESANAN</p>
-                          <p className="text-lg font-bold text-[#3D2B1F]">#{order.orderNumber || order.id.toString().slice(-4).toUpperCase()}</p>
+                          <p className="text-lg font-bold text-[#3D2B1F]">#{getSequentialOrderNumber(order, orders)}</p>
                         </div>
                         <div className="absolute right-0 flex gap-1">
                           <button 
@@ -5210,14 +5306,14 @@ function OwnerScreen({
 
                       <div className="flex items-start justify-between border-b border-[#3D2B1F]/5 pb-3">
                         <div className="text-left">
-                          <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">NAMA PELANGGAN</p>
-                          <div className="flex items-center gap-2">
-                            <p className="font-bold text-[#3D2B1F] text-lg">{order.customerName}</p>
-                          </div>
+                          <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">INFO PELANGGAN</p>
+                          <p className="font-bold text-[#3D2B1F] text-lg mt-0.5">{order.customerName || 'Pelanggan'}</p>
                           {order.customerPhone && (
-                            <p className="text-xs text-[#3D2B1F]/60 mt-0.5 flex items-center gap-1">
-                              <Phone size={10} /> {order.customerPhone}
-                            </p>
+                            <div className="flex items-center gap-2 mt-0.5">
+                              <p className="font-bold text-[#3D2B1F]/80 text-sm flex items-center gap-1">
+                                <Phone size={12} /> {order.customerPhone}
+                              </p>
+                            </div>
                           )}
                           {order.customerAddress && (
                             <p className="text-xs text-[#3D2B1F]/60 mt-1 flex items-start gap-1">
@@ -5226,7 +5322,7 @@ function OwnerScreen({
                           )}
                         </div>
                         <div className="flex flex-col items-end justify-center">
-                          <span className={`text-[10px] font-bold px-2.5 py-1 rounded-lg uppercase tracking-wider ${
+                          <span className={`text-[10px] font-bold px-3 py-1 rounded-full uppercase tracking-wider ${
                             order.status === 'selesai' ? 'bg-green-50 text-green-600' : 'bg-red-50 text-red-600'
                           }`}>
                             {order.status}
@@ -5239,8 +5335,8 @@ function OwnerScreen({
                           className="cursor-pointer hover:bg-[#3D2B1F]/5 p-2 -m-2 rounded-xl transition-colors"
                           onClick={() => openEditSalesOrderModal(order)}
                         >
-                          <div className="bg-[#F3F1ED] p-5 rounded-[2rem] border border-[#3D2B1F]/5">
-                            <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-[0.2em] mb-4">MENU PESANAN</p>
+                          <div>
+                            <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest mb-2">MENU PESANAN</p>
                             {(!order.items || order.items.length === 0) ? (
                               <p className="text-[10px] text-[#3D2B1F]/40 italic">Belum ada rincian menu. Klik untuk edit.</p>
                             ) : (() => {
@@ -5260,9 +5356,10 @@ function OwnerScreen({
                                     addonsMap[gi.item.name] = (addonsMap[gi.item.name] || 0) + gi.quantity;
                                   }
                                 }
-                                if (gi.toppings && gi.toppings.length > 0) {
-                                  gi.toppings.forEach(t => {
-                                    addonsMap[t] = (addonsMap[t] || 0) + gi.quantity;
+                                const toppingsSource = gi.accumulatedToppings || gi.toppings;
+                                if (toppingsSource && toppingsSource.length > 0) {
+                                  toppingsSource.forEach(t => {
+                                    addonsMap[t] = (addonsMap[t] || 0) + 1;
                                   });
                                 }
                               });
@@ -5272,10 +5369,10 @@ function OwnerScreen({
                                   {mains.map((item, idx) => {
                                     const uPrice = (item.item.priceNum || parseInt(item.item.price?.toString().replace(/[^0-9]/g, '') || '0') || 0);
                                     return (
-                                      <div key={`main-${idx}`} className="mb-4 last:mb-0">
+                                      <div key={`main-${idx}`} className="mb-2">
                                         <div className="flex justify-between items-start">
-                                          <p className="text-sm font-bold text-[#3D2B1F] leading-tight flex-1 pr-4">
-                                            {item.item.name} - {item.quantity}
+                                          <p className="text-sm font-bold text-[#3D2B1F] leading-tight">
+                                            {item.item.name.toLowerCase()} - {item.quantity}
                                           </p>
                                           <span className="text-sm font-bold text-[#3D2B1F] whitespace-nowrap">
                                             Rp {(uPrice * item.quantity).toLocaleString('id-ID')}
@@ -5285,19 +5382,22 @@ function OwnerScreen({
                                     );
                                   })}
                                   
+                                  <div className="border-t border-dashed border-[#3D2B1F]/20 my-2"></div>
+
                                   {Object.keys(addonsMap).length > 0 && (
-                                    <div className="mt-4 pt-4 border-t border-[#3D2B1F]/5">
-                                      <p className="text-[9px] font-bold text-[#3D2B1F]/40 uppercase tracking-[0.2em] mb-3">ADD ON</p>
-                                      <div className="space-y-2">
+                                    <div className="mb-2">
+                                      <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest mb-1.5">ADD ON :</p>
+                                      <div className="space-y-1">
                                         {Object.entries(addonsMap).map(([name, count]) => {
                                           const tPrice = getToppingPrice(name);
-                                          const cleanName = name.split('+')[0].split('Rp')[0].trim();
+                                          const cleanName = name.split('+')[0].split('Rp')[0].trim().toLowerCase();
+                                          const isSaus = cleanName.includes('saus') || cleanName.includes('sambal') || cleanName.includes('tomat');
                                           return (
                                             <div key={name} className="flex justify-between items-center text-sm font-bold text-[#3D2B1F] tracking-tight">
                                               <span>
-                                                {cleanName} - {count}
+                                                {isSaus ? cleanName : `${cleanName} - ${count}`}
                                               </span>
-                                              <span className="font-bold">Rp {(tPrice * count).toLocaleString('id-ID')}</span>
+                                              <span>Rp {(tPrice * count).toLocaleString('id-ID')}</span>
                                             </div>
                                           );
                                         })}
@@ -5307,13 +5407,15 @@ function OwnerScreen({
                                 </>
                               );
                             })()}
+                            
+                            <div className="border-t border-dashed border-[#3D2B1F]/20 my-2"></div>
                           </div>
                         </div>
 
                         <div className="space-y-4">
                           <div className="bg-[#FAF9F6] p-5 rounded-[1.5rem] border border-[#D4AF37]/10 flex justify-between items-center">
-                            <p className="text-xs font-bold text-[#3D2B1F]/50">Total pembayaran</p>
-                            <p className="text-2xl font-black text-[#3D2B1F]">Rp. {(order.total || 0).toLocaleString('id-ID')}</p>
+                            <p className="text-[10px] font-bold text-[#3D2B1F]/40 tracking-widest uppercase">TOTAL PEMBAYARAN</p>
+                            <p className="text-sm font-bold text-[#3D2B1F]">Rp {(order.total || 0).toLocaleString('id-ID')}</p>
                           </div>
                           
                           {order.items && Array.isArray(order.items) && order.items.some(i => i.notes) && (
@@ -5549,7 +5651,7 @@ function OwnerScreen({
                     <div className="flex items-center justify-between border-b border-[#3D2B1F]/5 pb-3">
                       <div>
                         <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">NOTA PESANAN</p>
-                        <p className="text-lg font-bold text-[#3D2B1F]">#{order.orderNumber || order.id.toString().slice(-4).toUpperCase()}</p>
+                        <p className="text-lg font-bold text-[#3D2B1F]">#{getSequentialOrderNumber(order, orders)}</p>
                       </div>
                       <div className="text-right">
                         <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">TANGGAL</p>
@@ -5616,7 +5718,7 @@ function OwnerScreen({
                 </div>
                 <div>
                   <h3 className="font-bold text-[#3D2B1F]">{currentUser?.displayName || customerName || 'Owner Account'}</h3>
-                  <p className="text-xs text-[#3D2B1F]/60">{currentUser?.email || customerEmail || OWNER_EMAIL}</p>
+                  <p className="text-xs text-[#3D2B1F]/60">{currentUser?.email || customerEmail || OWNER_EMAILS[0]}</p>
                   <div className="flex items-center gap-1 mt-1 text-green-600 bg-green-50 px-2 py-0.5 rounded-full w-fit">
                     <CheckCircle size={10} />
                     <span className="text-[9px] font-bold">Terhubung & Sinkronisasi Otomatis</span>
@@ -6580,7 +6682,7 @@ function OwnerScreen({
   );
 }
 
-function OrderHistoryCard({ order, onRateOrder, onDeleteOrder }: { key?: string | number, order: Order, onRateOrder?: (orderId: string, rating: number, feedback: string) => void, onDeleteOrder?: (orderId: string | string[]) => void }) {
+function OrderHistoryCard({ order, orderNum, onRateOrder, onDeleteOrder }: { key?: string | number, order: Order, orderNum?: string, onRateOrder?: (orderId: string, rating: number, feedback: string) => void, onDeleteOrder?: (orderId: string | string[]) => void }) {
   const [rating, setRating] = useState(order.rating || 0);
   const [feedback, setFeedback] = useState(order.feedback || '');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -6602,7 +6704,7 @@ function OrderHistoryCard({ order, onRateOrder, onDeleteOrder }: { key?: string 
     <div className="bg-white p-4 rounded-[2rem] border border-[#3D2B1F]/5 shadow-sm">
       <div className="flex justify-between items-center mb-2">
         <div className="flex flex-col">
-          <span className="text-xs font-bold text-[#3D2B1F]/60">#{order.orderNumber || order.id.slice(-4)}</span>
+          <span className="text-xs font-bold text-[#3D2B1F]/60">#{orderNum || String(1).padStart(2, '0')}</span>
           <span className={`text-[10px] font-bold uppercase ${order.status === 'selesai' ? 'text-green-500' : order.status === 'dibatalkan' ? 'text-red-500' : 'text-orange-500'}`}>
             {order.status}
           </span>
@@ -6625,81 +6727,45 @@ function OrderHistoryCard({ order, onRateOrder, onDeleteOrder }: { key?: string 
           <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-[0.2em] mb-4">MENU PESANAN</p>
           {(() => {
             const grouped = getGroupedItems(order.items);
-            const mains: any[] = [];
-            const addonsMap: Record<string, number> = {};
+            const allItems: Record<string, number> = {};
             
             grouped.forEach(gi => {
-              const nameLower = gi.item.name.toLowerCase();
-              const isToppingName = ['telur', 'sosis', 'sayur', 'cabe'].some(t => nameLower === t) || nameLower.includes('+rp') || nameLower.includes('+ rp');
-              const isMenuTambahan = nameLower === 'menu tambahan';
+              let name = gi.item.name.toLowerCase();
+              name = name.split('+ rp')[0].split('+rp')[0].trim();
+              allItems[name] = (allItems[name] || 0) + gi.quantity;
               
-              if (!isToppingName && !isMenuTambahan) {
-                mains.push(gi);
-              } else if (isToppingName || isMenuTambahan) {
-                if (isToppingName) {
-                  addonsMap[gi.item.name] = (addonsMap[gi.item.name] || 0) + gi.quantity;
-                }
-              }
-              if (gi.toppings && gi.toppings.length > 0) {
-                gi.toppings.forEach(t => {
-                  addonsMap[t] = (addonsMap[t] || 0) + gi.quantity;
+              const toppingsSource = gi.accumulatedToppings || gi.toppings;
+              if (toppingsSource && toppingsSource.length > 0) {
+                toppingsSource.forEach(t => {
+                  let tName = t.toLowerCase();
+                  tName = tName.split('+ rp')[0].split('+rp')[0].trim();
+                  allItems[tName] = (allItems[tName] || 0) + 1;
                 });
               }
             });
 
             return (
-              <>
-                {mains.map((item, idx) => {
-                  const basePriceNum = item.item.priceNum || parseInt(item.item.price?.replace(/[^0-9]/g, '') || '0') || 0;
-                  const displayBasePrice = basePriceNum || ((item.totalPrice / item.quantity) - (item.toppings || []).reduce((acc: number, t: string) => acc + getToppingPrice(t), 0));
-                  const uPrice = Math.round(displayBasePrice || (item.totalPrice / item.quantity));
-                  
-                  return (
-                    <div key={`main-${idx}`} className="mb-4 last:mb-0">
-                      <div className="flex justify-between items-center">
-                        <span className="text-sm text-[#3D2B1F] font-bold leading-tight flex-1 pr-4">
-                          {item.item.name} - {item.quantity}
-                        </span>
-                        <span className="text-sm text-[#3D2B1F] font-bold whitespace-nowrap">
-                          Rp {(uPrice * item.quantity).toLocaleString('id-ID')}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-                
-                {Object.keys(addonsMap).length > 0 && (
-                  <div className="mt-4 pt-4 border-t border-[#3D2B1F]/5">
-                    <p className="text-[9px] font-bold text-[#3D2B1F]/40 uppercase tracking-[0.2em] mb-3">ADD ON</p>
-                    <div className="space-y-2">
-                      {Object.entries(addonsMap).map(([name, count]) => {
-                        const tPrice = getToppingPrice(name);
-                        const cleanName = name.split('+')[0].split('Rp')[0].trim();
-                        return (
-                          <div key={name} className="flex justify-between items-center text-sm font-bold text-[#3D2B1F] tracking-tight">
-                            <span>
-                              {cleanName} - {count}
-                            </span>
-                            <span className="font-bold">Rp {(tPrice * count).toLocaleString('id-ID')}</span>
-                          </div>
-                        );
-                      })}
-                    </div>
+              <div className="space-y-2">
+                {Object.entries(allItems).map(([name, qty], idx) => (
+                  <div key={idx} className="flex justify-between items-start">
+                    <span className="text-sm text-[#3D2B1F] font-bold leading-tight flex-1 pr-4">
+                      {name} - {qty}
+                    </span>
                   </div>
-                )}
-              </>
+                ))}
+              </div>
             );
           })()}
         </div>
       </div>
       <div className="mb-4">
-        <div className="flex flex-col gap-3 bg-[#FAF9F6] p-5 rounded-[1.5rem] border border-[#D4AF37]/10 shadow-sm">
+        <div className="flex flex-col gap-3 pt-3">
           {order.isManual && order.customerName === "Dokumen Rekap" && (
              <span className="text-xs font-bold text-[#3D2B1F]/60">Upload Dokumen/Gambar Manual</span>
           )}
           <div className="flex justify-between items-center">
             <span className="text-[10px] font-bold uppercase tracking-[0.1em] text-[#3D2B1F]/50">Total Pembayaran</span>
-            <span className="text-2xl font-black text-[#3D2B1F] tracking-tight">Rp {(order.total || 0).toLocaleString('id-ID')}</span>
+            <span className="text-sm font-black text-[#3D2B1F] tracking-tight">Rp {(order.total || 0).toLocaleString('id-ID')}</span>
           </div>
         </div>
       </div>
@@ -7136,9 +7202,9 @@ function HomeScreen({
             </div>
           </div>
           
-          {orders.filter(o => (o.status === 'selesai' || o.status === 'dibatalkan') && (o.customerName === customerName || (currentUser && o.uid === currentUser.uid) || (currentUser && o.customerEmail === currentUser.email))).length > 0 ? (
+          {orders.filter(o => !o.isDeleted && (o.customerName === customerName || (currentUser && o.uid === currentUser.uid) || (currentUser && o.customerEmail === currentUser.email))).length > 0 ? (
             <div className="space-y-4">
-              {[...orders.filter(o => (o.status === 'selesai' || o.status === 'dibatalkan') && (o.customerName === customerName || (currentUser && o.uid === currentUser.uid) || (currentUser && o.customerEmail === currentUser.email)))]
+              {[...orders.filter(o => !o.isDeleted && (o.customerName === customerName || (currentUser && o.uid === currentUser.uid) || (currentUser && o.customerEmail === currentUser.email)))]
                 .sort((a, b) => {
                   const numA = parseInt(a.orderNumber || '0', 10);
                   const numB = parseInt(b.orderNumber || '0', 10);
@@ -7147,8 +7213,8 @@ function HomeScreen({
                   const timeB = b.timestamp instanceof Date ? b.timestamp : new Date(b.timestamp);
                   return timeB.getTime() - timeA.getTime();
                 })
-                .map((order, idx) => (
-                <OrderHistoryCard key={order.firebaseKey || `${order.id}-${order.sessionId || idx}`} order={order} onRateOrder={onRateOrder} onDeleteOrder={onDeleteOrder} />
+                .map((order, idx, arr) => (
+                <OrderHistoryCard key={order.firebaseKey || `${order.id}-${order.sessionId || idx}`} order={order} orderNum={String(arr.length - idx).padStart(2, '0')} onRateOrder={onRateOrder} onDeleteOrder={onDeleteOrder} />
               ))}
             </div>
           ) : (
@@ -7177,30 +7243,22 @@ function HomeScreen({
                     <img src={cartItem.item.img} className="w-full h-full object-cover" alt={cartItem.item.name} referrerPolicy="no-referrer" />
                   </div>
                   <div className="flex-1">
-                    <h4 className="font-bold text-[#3D2B1F]">{cartItem.item.name} - {cartItem.quantity}</h4>
+                    <h4 className="font-bold text-[#3D2B1F]">{cartItem.item.name.toLowerCase()} - {cartItem.quantity}</h4>
                     {cartItem.toppings && cartItem.toppings.length > 0 && (
                       <div className="mt-1">
-                        <p className="text-[10px] font-bold text-[#4A3728] mb-0.5">add on</p>
+                        <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest mb-0.5">add on :</p>
                         {Object.entries(cartItem.toppings.reduce((acc: any, t: string) => {
                           acc[t] = (acc[t] || 0) + 1;
                           return acc;
                         }, {})).map(([name, count]: [string, any]) => {
                           const isTelurGulung = cartItem.item.name.toLowerCase().includes('telur gulung');
-                          const isSaus = name.toLowerCase().includes('saus') || name.toLowerCase().includes('sambal');
+                          const isSaus = name.toLowerCase().includes('saus') || name.toLowerCase().includes('sambal') || name.toLowerCase().includes('tomat');
                           
-                          if (isTelurGulung && isSaus) {
-                            return (
-                              <p key={name} className="text-[10px] text-[#4A3728] flex items-center gap-1">
-                                <span className="text-[#D4AF37]">*</span>
-                                {name}
-                              </p>
-                            );
-                          }
+                          if (isSaus) { return ( <p key={name} className="text-[10px] font-bold text-[#3D2B1F] flex items-center gap-1"> {name.split('+')[0].split('Rp')[0].trim().toLowerCase()} </p> ); }
 
                           return (
-                            <p key={name} className="text-[10px] text-[#4A3728] flex items-center gap-1">
-                              <span className="text-[#D4AF37]">*</span>
-                              {name} : {count}
+                            <p key={name} className="text-[10px] font-bold text-[#3D2B1F] flex items-center gap-1">
+                              {name.split('+')[0].split('Rp')[0].trim().toLowerCase()} - {count}
                             </p>
                           );
                         })}
@@ -7209,9 +7267,11 @@ function HomeScreen({
                     {cartItem.notes && (
                       <p className="text-[10px] text-[#3D2B1F]/40 italic mt-1">Catatan: {cartItem.notes}</p>
                     )}
-                    <p className="text-xs font-bold text-[#D4AF37] mt-1">
-                      Rp {cartItem.totalPrice.toLocaleString()}
-                    </p>
+                    <div className="mt-2 pt-2 border-t border-dashed border-[#3D2B1F]/20">
+                      <p className="text-xs font-bold text-[#3D2B1F]">
+                        Total Rp {cartItem.totalPrice.toLocaleString()}
+                      </p>
+                    </div>
                   </div>
                   <div className="flex flex-col gap-2">
                     <button 
@@ -7704,7 +7764,7 @@ function HomeScreen({
                   // Strictly enforce customer-only view in the customer dashboard
                   return (o.customerName === customerName && customerName !== '') || (currentUser && o.uid === currentUser.uid);
                 }).slice(0, 15).map(order => {
-                  let title = `Update Pesanan #${order.orderNumber || String(order.id).slice(-4).toUpperCase()}`;
+                  let title = `Update Pesanan #${getSequentialOrderNumber(order, orders)}`;
                   let message = "";
                   
                   switch(order.status) {
@@ -7755,6 +7815,31 @@ function CheckoutScreen({ address, onAddressChange, paymentMethod, onPaymentMeth
   const [email, setEmail] = useState(customerEmail);
   const [error, setError] = useState<string | null>(null);
   const [isPlacingOrder, setIsPlacingOrder] = useState(false);
+  const [isQrExpanded, setIsQrExpanded] = useState(false);
+
+  const handleDownloadQR = async () => {
+    try {
+      const response = await fetch("https://raw.githubusercontent.com/Dinni-hub/QRIS-pembayaran/main/Screenshot%202026-04-22%20202242.png");
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = "QRIS-Indomi-Nite.png";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error("Gagal mengunduh QRIS:", err);
+      const link = document.createElement('a');
+      link.href = "https://raw.githubusercontent.com/Dinni-hub/QRIS-pembayaran/main/Screenshot%202026-04-22%20202242.png";
+      link.download = "QRIS-Indomi-Nite.png";
+      link.target = "_blank";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    }
+  };
 
   if (!cart || cart.length === 0) return null;
 
@@ -7793,50 +7878,47 @@ function CheckoutScreen({ address, onAddressChange, paymentMethod, onPaymentMeth
         <div className="space-y-6">
           {cart.map((cartItem, idx) => (
             <div key={idx} className="flex flex-col gap-2 bg-white p-4 rounded-2xl border border-[#3D2B1F]/5 shadow-sm">
-              <div className="flex justify-between items-start">
-                <div className="flex items-center gap-4">
-                  <div className="h-12 w-12 rounded-xl overflow-hidden shrink-0 shadow-sm">
-                    <img src={cartItem.item.img} className="w-full h-full object-cover" alt={cartItem.item.name} referrerPolicy="no-referrer" />
-                  </div>
-                  <div>
-                    <p className="font-sans font-bold text-[#3D2B1F]">{cartItem.item.name}</p>
-                    <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest">{cartItem.quantity}x Pesanan</p>
-                  </div>
-                </div>
-                <p className="font-bold text-[#3D2B1F]">Rp {(cartItem.totalPrice / cartItem.quantity).toLocaleString()}</p>
-              </div>
-              
-              {(!cartItem.item.categories.includes('Snack') || cartItem.item.name === 'Telur Gulung' || cartItem.item.name === 'Telur Gulung Sosis') && cartItem.toppings && cartItem.toppings.length > 0 && (
-                <div className="mt-1 pl-16">
-                  <p className="text-[10px] font-bold text-[#3D2B1F]/40 uppercase tracking-widest mb-1">add on</p>
-                  <div className="space-y-0.5">
-                    {Object.entries(cartItem.toppings.reduce((acc: any, t: string) => {
-                      acc[t] = (acc[t] || 0) + 1;
-                      return acc;
-                    }, {})).map(([name, count]: [string, any]) => {
-                      const isTelurGulung = cartItem.item.name.toLowerCase().includes('telur gulung');
-                      const isSaus = name.toLowerCase().includes('saus') || name.toLowerCase().includes('sambal');
-                      const cleanName = name.split('+')[0].split('Rp')[0].trim();
+              <div className="flex flex-col gap-1">
+                <div className="flex justify-between items-start">
+                  <div className="flex items-center gap-4 w-full">
+                    <div className="h-12 w-12 rounded-xl overflow-hidden shrink-0 shadow-sm self-start">
+                      <img src={cartItem.item.img} className="w-full h-full object-cover" alt={cartItem.item.name} referrerPolicy="no-referrer" />
+                    </div>
+                    <div className="flex-1 space-y-1">
+                      <div className="flex justify-between items-start w-full">
+                        <p className="font-sans font-bold text-[#3D2B1F]">{cartItem.item.name.toLowerCase()} - {cartItem.quantity}</p>
+                        <p className="font-bold text-[#3D2B1F] whitespace-nowrap ml-2">Rp {cartItem.totalPrice.toLocaleString()}</p>
+                      </div>
                       
-                      if (isTelurGulung && isSaus) {
-                        return (
-                          <p key={name} className="text-[11px] text-[#4A3728] flex items-center gap-1">
-                            <span className="text-[#D4AF37]">*</span>
-                            {cleanName}
-                          </p>
-                        );
-                      }
-
-                      return (
-                        <p key={name} className="text-[11px] text-[#4A3728] flex items-center gap-1">
-                          <span className="text-[#D4AF37]">*</span>
-                          {cleanName} : {count}
-                        </p>
-                      );
-                    })}
+                      {(!cartItem.item.categories.includes('Snack') || cartItem.item.name === 'Telur Gulung' || cartItem.item.name === 'Telur Gulung Sosis') && cartItem.toppings && cartItem.toppings.length > 0 && (
+                        <div className="space-y-1">
+                          {Object.entries(cartItem.toppings.reduce((acc: any, t: string) => {
+                            acc[t] = (acc[t] || 0) + 1;
+                            return acc;
+                          }, {})).map(([name, count]: [string, any]) => {
+                            const cleanName = name.split('+')[0].split('Rp')[0].trim().toLowerCase();
+                            const isSaus = cleanName.includes('saus') || cleanName.includes('sambal') || cleanName.includes('tomat');
+                            
+                            if (isSaus) {
+                              return (
+                                <p key={name} className="font-sans font-bold text-[#3D2B1F]">
+                                  {cleanName}
+                                </p>
+                              );
+                            }
+                            
+                            return (
+                              <p key={name} className="font-sans font-bold text-[#3D2B1F]">
+                                {cleanName} - {count}
+                              </p>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
-              )}
+              </div>
               
               {cartItem.notes && (
                 <div className="mt-1 pl-16">
@@ -7873,13 +7955,35 @@ function CheckoutScreen({ address, onAddressChange, paymentMethod, onPaymentMeth
               />
             </div>
             <div>
-              <label className="text-xs font-bold uppercase tracking-widest text-[#3D2B1F]/40 ml-2 mb-1 block">Alamat Pengantaran *</label>
-              <textarea 
-                value={address}
-                onChange={(e) => onAddressChange(e.target.value)}
-                className="w-full h-24 bg-white rounded-2xl p-4 text-sm font-medium border border-[#3D2B1F]/10 focus:outline-none focus:ring-2 focus:ring-[#3D2B1F]/20 resize-none"
-                placeholder="Contoh: depan gedung U, auditorium, ambil di stand indomi nite"
-              />
+              <label className="text-xs font-bold uppercase tracking-widest text-[#3D2B1F]/40 ml-2 mb-2 block">Alamat Pengantaran *</label>
+              <div className="space-y-3">
+                {[
+                  { id: 'pickup', label: 'Pick Up' },
+                  { id: 'auditorium', label: 'Auditorium' },
+                  { id: 'gedung-u', label: 'Depan Gedung U' }
+                ].map((option) => (
+                  <button
+                    key={option.id}
+                    onClick={() => onAddressChange(option.label)}
+                    className={`w-full p-4 rounded-xl flex items-center justify-between transition-colors border ${
+                      address === option.label 
+                        ? 'border-[#3D2B1F] bg-[#3D2B1F]/5' 
+                        : 'border-[#3D2B1F]/10 bg-white'
+                    }`}
+                  >
+                    <span className={`text-sm font-bold ${address === option.label ? 'text-[#3D2B1F]' : 'text-gray-600'}`}>
+                      {option.label}
+                    </span>
+                    <div className={`w-5 h-5 rounded-full border-2 flex items-center justify-center ${
+                      address === option.label 
+                        ? 'border-[#3D2B1F]' 
+                        : 'border-gray-300'
+                    }`}>
+                      {address === option.label && <div className="w-2.5 h-2.5 bg-[#3D2B1F] rounded-full" />}
+                    </div>
+                  </button>
+                ))}
+              </div>
             </div>
             {error && <p className="text-red-500 text-xs font-bold ml-2">{error}</p>}
           </div>
@@ -7908,8 +8012,9 @@ function CheckoutScreen({ address, onAddressChange, paymentMethod, onPaymentMeth
                 <img 
                   src="https://raw.githubusercontent.com/Dinni-hub/QRIS-pembayaran/main/Screenshot%202026-04-22%20202242.png" 
                   alt="QRIS Pembayaran Indomi Nite" 
-                  className="max-w-[200px] w-full rounded-xl object-contain drop-shadow-md"
+                  className="max-w-[200px] w-full rounded-xl object-contain drop-shadow-md cursor-pointer hover:scale-105 transition-transform"
                   referrerPolicy="no-referrer"
+                  onClick={() => setIsQrExpanded(true)}
                 />
             </div>
           )}
@@ -7968,6 +8073,48 @@ function CheckoutScreen({ address, onAddressChange, paymentMethod, onPaymentMeth
         </motion.button>
       </div>
       </div>
+      <AnimatePresence>
+        {isQrExpanded && (
+          <motion.div 
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[100] bg-black/90 flex flex-col items-center justify-center p-6"
+            onClick={() => setIsQrExpanded(false)}
+          >
+            <motion.div
+              initial={{ scale: 0.9, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.9, opacity: 0 }}
+              className="relative w-full max-w-sm"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button 
+                onClick={() => setIsQrExpanded(false)}
+                className="absolute -top-12 right-0 h-10 w-10 bg-white/10 rounded-full flex items-center justify-center text-white"
+              >
+                <X size={20} />
+              </button>
+              <div className="bg-white p-4 rounded-3xl w-full">
+                <img 
+                  src="https://raw.githubusercontent.com/Dinni-hub/QRIS-pembayaran/main/Screenshot%202026-04-22%20202242.png" 
+                  alt="QRIS Pembayaran Indomi Nite Full" 
+                  className="w-full h-auto rounded-xl object-contain drop-shadow-md"
+                  referrerPolicy="no-referrer"
+                />
+              </div>
+              <p className="text-white text-center mt-6 text-[10px] font-bold tracking-[0.2em] uppercase">Screenshot atau unduh untuk membayar</p>
+              <button 
+                onClick={handleDownloadQR} 
+                className="mt-4 w-full bg-white text-[#3D2B1F] shadow-lg rounded-xl flex items-center justify-center p-4 gap-2 active:scale-95 transition-transform"
+              >
+                <Download size={18} /> 
+                <span className="font-bold text-xs tracking-widest uppercase">Unduh QRIS</span>
+              </button>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </motion.div>
   );
 }
@@ -8010,7 +8157,8 @@ function DetailScreen({ item, onBack, onAddToCart, onBuyNow }: { item: any, onBa
   };
 
   const pricePerItem = calculateItemPrice(item.name, item.priceNum, selectedToppings);
-  const totalPrice = pricePerItem * quantity;
+  const toppingsTotal = selectedToppings.reduce((acc, t) => acc + getToppingPrice(t), 0);
+  const totalPrice = (item.priceNum * quantity) + toppingsTotal;
 
   const handleAddToCart = () => {
     onAddToCart({
@@ -8052,7 +8200,7 @@ function DetailScreen({ item, onBack, onAddToCart, onBuyNow }: { item: any, onBa
         />
         <div className="absolute top-6 left-6 right-6 flex justify-between items-center z-10">
           <button 
-            onClick={onBack}
+            onClick={handleAddToCart}
             className="h-10 w-10 flex items-center justify-center rounded-full bg-black/20 backdrop-blur-md text-white"
           >
             <ArrowLeft size={20} />
@@ -8185,21 +8333,12 @@ function DetailScreen({ item, onBack, onAddToCart, onBuyNow }: { item: any, onBa
           </div>
           
           <motion.button 
-            onClick={handleAddToCart}
-            whileHover={{ scale: 1.02 }}
-            whileTap={{ scale: 0.98 }}
-            className="w-full bg-[#3D2B1F] text-[#F5F2EA] h-12 rounded-xl font-bold text-xs uppercase tracking-wider flex items-center justify-center shadow-md"
-          >
-            <span>+ Keranjang</span>
-          </motion.button>
-          
-          <motion.button 
             onClick={handleBuyNow}
             whileHover={{ scale: 1.02 }}
             whileTap={{ scale: 0.98 }}
             className="w-full bg-[#3D2B1F] text-[#F5F2EA] h-12 rounded-xl font-bold text-xs uppercase tracking-wider flex items-center justify-center shadow-xl"
           >
-            <span>Beli Langsung</span>
+            <span>Pesan Sekarang</span>
             <span className="text-[10px] opacity-80 ml-2">Rp {totalPrice.toLocaleString()}</span>
           </motion.button>
         </div>
@@ -8209,10 +8348,10 @@ function DetailScreen({ item, onBack, onAddToCart, onBuyNow }: { item: any, onBa
   );
 }
 
-function OrdersScreen({ onBack, onGoHome, orders, cart, customerName, currentUser, onRateOrder }: { onBack: () => void, onGoHome: (tab?: string) => void, orders: Order[], cart?: CartItem[], customerName: string, currentUser: any, onRateOrder: (orderId: string, rating: number, feedback: string) => void }) {
+function OrdersScreen({ onBack, onGoHome, orders, cart, customerName, currentUser, onRateOrder, onNewOrder }: { onBack: () => void, onGoHome: (tab?: string) => void, orders: Order[], cart?: CartItem[], customerName: string, currentUser: any, onRateOrder: (orderId: string, rating: number, feedback: string) => void, onNewOrder?: () => void }) {
   const [now, setNow] = useState(Date.now());
   // Force editor sync
-  const activeOrders = [...orders.filter(o => o.status !== 'selesai' && o.status !== 'dibatalkan' && (o.customerName === customerName || (currentUser && o.uid === currentUser.uid) || (currentUser && o.customerEmail === currentUser.email)))].sort((a, b) => {
+  const activeOrders = [...orders.filter(o => !o.isDeleted && o.status !== 'selesai' && o.status !== 'dibatalkan' && (o.customerName === customerName || (currentUser && o.uid === currentUser.uid) || (currentUser && o.customerEmail === currentUser.email)))].sort((a, b) => {
     const numA = parseInt(a.orderNumber || '0', 10);
     const numB = parseInt(b.orderNumber || '0', 10);
     if (numA !== numB && !isNaN(numA) && !isNaN(numB)) return numB - numA;
@@ -8265,7 +8404,10 @@ function OrdersScreen({ onBack, onGoHome, orders, cart, customerName, currentUse
               Kamu belum membuat pesanan apapun. Yuk, pesan Mie spesialmu sekarang!
             </p>
             <button 
-              onClick={() => onGoHome('home')}
+              onClick={() => {
+                if(onNewOrder) onNewOrder();
+                onGoHome('home');
+              }}
               className="bg-[#3D2B1F] text-[#F5F2EA] px-8 py-4 rounded-full font-bold uppercase tracking-widest text-xs shadow-xl hover:bg-black transition-colors"
             >
               Pesan Sekarang
@@ -8350,35 +8492,48 @@ function OrdersScreen({ onBack, onGoHome, orders, cart, customerName, currentUse
                     <div className="w-full space-y-6">
                       {activeOrders.map((order, idx) => (
                         <div key={order.firebaseKey || `${order.id}-${order.sessionId || idx}`} className={`w-full bg-white rounded-[2.5rem] p-6 shadow-sm border border-[#3D2B1F]/5`}>
-                          <div className="flex justify-between items-center mb-4">
-                            <div className="flex flex-col">
-                               <p className="text-xs font-bold text-[#3D2B1F] uppercase tracking-widest">Detail Pesanan</p>
-                              <p className="text-sm font-bold text-[#3D2B1F] mt-1">{order.customerName}</p>
-                            </div>
+                          <div className="mb-4">
+                             <p className="text-[10px] font-bold text-[#3D2B1F] uppercase tracking-widest">Detail Pesanan</p>
                           </div>
                           <div className="space-y-4">
-                            {order.items && Array.isArray(order.items) && order.items.filter(i => i && i.item).map((item, idx) => (
-                              <div key={idx} className="flex justify-between items-start">
-                                <div className="flex-1">
-                                  <p className="text-sm font-bold text-[#3D2B1F]">
-                                    {item.item.name} - {item.quantity}
-                                  </p>
-                                  {item.toppings && item.toppings.length > 0 && (
-                                    <p className="text-xs text-[#3D2B1F]/60 mt-0.5">
-                                      Add On: {item.toppings.join(', ')}
+                            {order.items && Array.isArray(order.items) && order.items.filter(i => i && i.item).map((item, idx) => {
+                                const toppingCounts = (item.toppings || []).reduce((acc: any, t: string) => {
+                                  acc[t] = (acc[t] || 0) + 1;
+                                  return acc;
+                                }, {});
+                                const toppingsTotal = (item.toppings || []).reduce((acc: number, t: string) => acc + getToppingPrice(t), 0);
+                                const baseItemPrice = item.totalPrice - toppingsTotal;
+
+                                return (
+                                <div key={idx} className="flex flex-col border-b border-dashed border-[#3D2B1F]/20 pb-4 mb-4 last:border-0 last:pb-0 last:mb-0">
+                                  <div className="flex justify-between items-start">
+                                    <p className="text-sm font-bold text-[#3D2B1F]">
+                                      {item.item.name} - {item.quantity}
                                     </p>
+                                    <p className="text-sm font-bold text-[#3D2B1F]">
+                                      Rp {baseItemPrice.toLocaleString()}
+                                    </p>
+                                  </div>
+                                  {item.toppings && item.toppings.length > 0 && (
+                                    <div className="mt-2 pt-2 border-t border-dashed border-[#3D2B1F]/20">
+                                      <p className="text-[10px] text-[#3D2B1F]/60 uppercase tracking-widest mb-1 font-bold">Add on:</p>
+                                      {Object.entries(toppingCounts).map(([tName, tCount]: [string, any], tIdx) => {
+                                        const cleanName = tName.replace(/\s*\+?\s*Rp\s*[\d\.]+/gi, '').trim();
+                                        return (
+                                        <div key={tIdx} className="flex justify-between items-start text-xs text-[#3D2B1F]/80">
+                                          <p className="font-bold">{cleanName} - {tCount}</p>
+                                          <p className="font-bold">Rp {(tCount * getToppingPrice(tName)).toLocaleString()}</p>
+                                        </div>
+                                      )})}
+                                    </div>
                                   )}
                                   {item.notes && (
-                                    <p className="text-xs text-[#3D2B1F]/60 mt-0.5 italic">
-                                      Catatan: {item.notes}
+                                    <p className="text-xs text-[#3D2B1F]/60 mt-2 italic">
+                                      catatan: {item.notes}
                                     </p>
                                   )}
                                 </div>
-                                <p className="text-sm font-bold text-[#3D2B1F]">
-                                  Rp {item.totalPrice.toLocaleString()}
-                                </p>
-                              </div>
-                            ))}
+                              )})}
                           </div>
                           
                           <div className="mt-4 pt-4 border-t border-[#3D2B1F]/5 space-y-2">
@@ -8395,6 +8550,17 @@ function OrdersScreen({ onBack, onGoHome, orders, cart, customerName, currentUse
               );
             })()}
             
+            <div className="w-full mt-2 mb-8 flex justify-center">
+              <button 
+                onClick={() => {
+                  if(onNewOrder) onNewOrder();
+                  onGoHome('home');
+                }}
+                className="bg-[#3D2B1F] text-[#F5F2EA] px-8 py-4 rounded-full font-bold uppercase tracking-widest text-xs shadow-xl hover:bg-black transition-colors shadow-lg"
+              >
+                Pesan Baru / Tambah Pesanan
+              </button>
+            </div>
 
           </div>
         )}
@@ -8584,7 +8750,8 @@ function EditCartItemModal({
   };
 
   const pricePerItem = calculateItemPrice(item.name, item.priceNum, selectedToppings);
-  const totalPrice = pricePerItem * quantity;
+  const toppingsTotal = selectedToppings.reduce((acc, t) => acc + getToppingPrice(t), 0);
+  const totalPrice = (item.priceNum * quantity) + toppingsTotal;
 
   return (
     <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm" onClick={onClose}>

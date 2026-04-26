@@ -81,7 +81,8 @@ service cloud.firestore {
       // We restrict updates to only the rating, feedback, appRating, and appFeedback fields
       allow update: if isOwner() || 
                     (isAuthenticated() && ('uid' in resource.data) && resource.data.uid == request.auth.uid &&
-                     request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rating', 'feedback', 'appRating', 'appFeedback', 'status']) &&
+                     request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rating', 'feedback', 'appRating', 'appFeedback', 'status', 'isDeleted']) &&
+                     (!('isDeleted' in request.resource.data) || request.resource.data.isDeleted is bool) &&
                      (!('rating' in request.resource.data) || (request.resource.data.rating is number && request.resource.data.rating >= 1 && request.resource.data.rating <= 5)) &&
                      (!('feedback' in request.resource.data) || (request.resource.data.feedback is string && request.resource.data.feedback.size() < 1000)) &&
                      (!('appRating' in request.resource.data) || (request.resource.data.appRating is number && request.resource.data.appRating >= 1 && request.resource.data.appRating <= 5)) &&
@@ -127,6 +128,11 @@ service cloud.firestore {
       allow read: if isAuthenticated() && request.auth.uid == sessionId;
       allow create, update: if isAuthenticated() && request.auth.uid == sessionId && 
                              request.resource.data.secret == 'IndominiteSecret2026';
+    }
+    
+    // Counters Collection
+    match /counters/{counterId} {
+      allow read, write: if isAuthenticated();
     }
     
     // Default deny
