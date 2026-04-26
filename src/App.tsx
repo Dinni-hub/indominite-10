@@ -7983,6 +7983,33 @@ function CheckoutScreen({ address, onAddressChange, paymentMethod, onPaymentMeth
                     </div>
                   </button>
                 ))}
+                
+                <div className="relative">
+                  <input 
+                    type="text" 
+                    value={!['', 'Pick Up', 'Auditorium', 'Depan Gedung U'].includes(address || '') ? address : ''}
+                    onChange={(e) => onAddressChange(e.target.value)}
+                    onFocus={() => {
+                      if (['Pick Up', 'Auditorium', 'Depan Gedung U'].includes(address || '')) {
+                         onAddressChange('');
+                      }
+                    }}
+                    className={`w-full min-h-[56px] py-4 pl-4 pr-12 rounded-xl text-sm font-bold placeholder-gray-400 border transition-colors focus:outline-none focus:ring-2 focus:ring-[#3D2B1F]/20 ${
+                      (!['', 'Pick Up', 'Auditorium', 'Depan Gedung U'].includes(address || ''))
+                        ? 'border-[#3D2B1F] bg-[#3D2B1F]/5 text-[#3D2B1F]' 
+                        : 'border-[#3D2B1F]/10 bg-white text-gray-600'
+                    }`}
+                    placeholder="Contoh: Kantin kejujuran"
+                  />
+                  {(!['', 'Pick Up', 'Auditorium', 'Depan Gedung U'].includes(address || '')) && (
+                    <div className="absolute right-4 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full border-2 border-[#3D2B1F] flex items-center justify-center pointer-events-none">
+                      <div className="w-2.5 h-2.5 bg-[#3D2B1F] rounded-full" />
+                    </div>
+                  )}
+                  {['', 'Pick Up', 'Auditorium', 'Depan Gedung U'].includes(address || '') && (
+                    <div className="absolute right-4 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full border-2 border-gray-300 pointer-events-none"></div>
+                  )}
+                </div>
               </div>
             </div>
             {error && <p className="text-red-500 text-xs font-bold ml-2">{error}</p>}
